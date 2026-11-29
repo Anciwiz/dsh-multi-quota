@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "多订阅 AI 额度与重置监控",
+    "description": "右上角可折叠悬浮胶囊，实时显示 OpenCode Go 的 5 小时 / 本周 / 本月真实剩余额度与重置时刻（官方用量接口，密钥不出本机），并用本地 5 小时计时器与手动校准追踪 ChatGPT Plus、Gemini AI Pro。三色预警、一键分流提示、每家官方用量页直达链接。",
+    "detail": "docs/DETAIL.md"
+  }
+}

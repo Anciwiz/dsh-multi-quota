@@ -1,0 +1,27 @@
+{
+  "name": "dsh-quota-monitor",
+  "version": "1.9.0",
+  "description": "多订阅 AI 额度与重置监控：OpenCode Go / ChatGPT Plus / Gemini AI Pro 三合一悬浮看板",
+  "type": "module",
+  "license": "MIT",
+  "author": "dsh-quota-monitor contributors",
+  "keywords": ["dsh", "dsh-plugin", "quota", "usage", "opencode", "gemini", "chatgpt"],
+  "engines": {
+    "dsh": ">=0.2.2-rc.5"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": ["index.js", "client.js", "cordis.patch.yml", "locale/*.json", "docs", "icon.svg", "README.md", "README.zh.md", "LICENSE"],
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": ["@deepseek-ai/dsh-client-ui-conversation"]
+    }
+  }
+}

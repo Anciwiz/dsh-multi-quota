@@ -1,0 +1,3 @@
+- insert:
+    - id: dsh-quota-monitor
+      name: 'dsh-quota-monitor'
