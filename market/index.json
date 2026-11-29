@@ -1,21 +1,21 @@
 {
     "format":  1,
     "title":  {
-                  "en":  "dsh-quota-monitor",
+                  "en":  "dsh-multi-quota",
                   "zh":  "多订阅额度监控"
               },
     "description":  {
-                        "en":  "Index of dsh-quota-monitor, a multi-subscription AI quota monitor for DeepSeek Harness",
-                        "zh":  "dsh-quota-monitor 的插件索引：DeepSeek Harness 多订阅 AI 额度监控"
+                        "en":  "Plugin index for dsh-multi-quota, a multi-subscription AI quota monitor for DeepSeek Harness.",
+                        "zh":  "dsh-multi-quota 的插件索引：DeepSeek Harness 多订阅 AI 额度监控。"
                     },
     "metadata":  {
                      "categories":  {
-                                        "monitoring":  {
-                                                           "title":  {
-                                                                         "en":  "Monitoring",
-                                                                         "zh":  "监控"
-                                                                     }
-                                                       }
+                                        "usage":  {
+                                                      "title":  {
+                                                                    "en":  "Usage",
+                                                                    "zh":  "用量"
+                                                                }
+                                                  }
                                     },
                      "labels":  {
                                     "quota":  {
@@ -34,7 +34,7 @@
                  },
     "plugins":  [
                     {
-                        "name":  "dsh-quota-monitor",
+                        "name":  "dsh-multi-quota",
                         "title":  {
                                       "en":  "Multi-subscription quota monitor",
                                       "zh":  "多订阅额度监控"
@@ -45,12 +45,12 @@
                                         },
                         "icon":  "icons/quota-monitor.svg",
                         "author":  "Anciwiz",
-                        "homepage":  "https://github.com/Anciwiz/dsh-quota-monitor#readme",
+                        "homepage":  "https://github.com/Anciwiz/dsh-multi-quota#readme",
                         "repository":  {
-                                           "url":  "https://github.com/Anciwiz/dsh-quota-monitor"
+                                           "url":  "https://github.com/Anciwiz/dsh-multi-quota"
                                        },
                         "metadata":  {
-                                         "category":  "monitoring",
+                                         "category":  "usage",
                                          "labels":  [
                                                         "quota",
                                                         "overlay"
@@ -59,11 +59,11 @@
                         "versions":  [
                                          {
                                              "version":  "1.9.0",
-                                             "publishTimestamp":  1795974664,
+                                             "publishTimestamp":  1795974829,
                                              "source":  {
                                                             "type":  "git",
-                                                            "url":  "https://github.com/Anciwiz/dsh-quota-monitor",
-                                                            "commit":  "0766d0095d76b1eb9f0f0a03fd0661bca91bf118"
+                                                            "url":  "https://github.com/Anciwiz/dsh-multi-quota",
+                                                            "commit":  "8703b390688720ac602a20e335169681c2b4d245"
                                                         },
                                              "engines":  {
                                                              "dsh":  "\u003e=0.2.2-rc.5"
