@@ -558,6 +558,8 @@ function cliWindowOf(bucket) {
   if (bucket.disabled === true) return null
   const rawFraction = bucket.remaining_fraction
   if (rawFraction === null || rawFraction === undefined || rawFraction === '') return null
+  // 布尔值不是比例：true/false 转成数值会变成 100% / 0%，必须拒掉
+  if (typeof rawFraction === 'boolean') return null
   const fraction = Number(rawFraction)
   // 越界值拒绝（保留真正的 0：用户确实用光了）
   if (!Number.isFinite(fraction) || fraction < 0 || fraction > 1) return null
@@ -585,36 +587,52 @@ function parseCliUsage(payload) {
   const data = payload && payload.command && payload.command.data
   if (!data || !Array.isArray(data.groups)) throw new Error('cli-no-usage-data')
   const pools = {}
+  const poolOf = (groupName) => {
+    if (!groupName) return null
+    if (/gemini/i.test(groupName)) return 'gemini'
+    if (/(claude|gpt|3p)/i.test(groupName)) return 'gpt'
+    return null
+  }
+  const ensure = (key, name) => {
+    if (!pools[key]) pools[key] = { name: name || key, weekly: null, fiveH: null }
+    else if (name && (!pools[key].name || pools[key].name === key)) pools[key].name = name
+    return pools[key]
+  }
+  const accept = (groupName, bucket, target, onlyIfMissing) => {
+    const value = cliWindowOf(bucket)
+    if (!value) return
+    const pool = ensure(target.pool, groupName)
+    if (onlyIfMissing && pool[target.win]) return
+    pool[target.win] = value
+  }
+
+  // 第一遍：只认四个已知桶 ID，它们的值永远优先
   for (const group of data.groups) {
     if (!group || typeof group !== 'object') continue
     const groupName = String(group.name || '')
-    const groupPool = /gemini/i.test(groupName)
-      ? 'gemini'
-      : /(claude|gpt|3p)/i.test(groupName)
-        ? 'gpt'
-        : null
     const buckets = Array.isArray(group.buckets) ? group.buckets : []
     for (const bucket of buckets) {
       if (!bucket || typeof bucket !== 'object') continue
-      const id = String(bucket.id || '')
-      let target = CLI_BUCKETS[id] || null
-      // 只有在分组归属明确、且 window 字段明确时才接受未知 ID，绝不默认归到 gpt
-      if (!target) {
-        if (!groupPool) continue
-        if (bucket.window === 'weekly') target = { pool: groupPool, win: 'weekly' }
-        else if (bucket.window === '5h') target = { pool: groupPool, win: 'fiveH' }
-        else continue
-      }
-      const value = cliWindowOf(bucket)
-      if (!value) continue
-      if (!pools[target.pool]) {
-        pools[target.pool] = {
-          name: groupName || target.pool,
-          weekly: null,
-          fiveH: null,
-        }
-      }
-      pools[target.pool][target.win] = value
+      const target = CLI_BUCKETS[String(bucket.id || '')]
+      if (target) accept(groupName, bucket, target, false)
+    }
+  }
+  // 第二遍：未知 ID 只在分组归属明确、window 明确，且该窗口还没有已知桶时补位，
+  // 绝不覆盖已有数值（旧版会按出现顺序互相覆盖，导致假高读数）
+  for (const group of data.groups) {
+    if (!group || typeof group !== 'object') continue
+    const groupName = String(group.name || '')
+    const groupPool = poolOf(groupName)
+    if (!groupPool) continue
+    const buckets = Array.isArray(group.buckets) ? group.buckets : []
+    for (const bucket of buckets) {
+      if (!bucket || typeof bucket !== 'object') continue
+      if (CLI_BUCKETS[String(bucket.id || '')]) continue
+      let win = null
+      if (bucket.window === 'weekly') win = 'weekly'
+      else if (bucket.window === '5h') win = 'fiveH'
+      else continue
+      accept(groupName, bucket, { pool: groupPool, win }, true)
     }
   }
   if (!Object.keys(pools).length) throw new Error('cli-no-quota')

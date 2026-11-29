@@ -157,9 +157,9 @@ window.__ModuleLoader__.load({
 
     // Codex 快照 → 展示行；usedPct 同样是「已用」。
     // 快照是「上一次请求时」写下的，重置时刻已过就说明这份读数过期了，不能继续拿它报限流。
-    function buildCodexRows(codex) {
+    function buildCodexRows(codex, nowArg) {
       if (!codex || codex.status !== 'ok' || !codex.data) return null;
-      const now = Date.now();
+      const now = typeof nowArg === 'number' ? nowArg : Date.now();
       const rows = [];
       for (let i = 0; i < CODEX_LABELS.length; i += 1) {
         const win = codex.data[CODEX_LABELS[i][0]];
@@ -175,6 +175,36 @@ window.__ModuleLoader__.load({
         });
       }
       return rows.length ? rows : null;
+    }
+
+    // 汇总一组实时行（OpenCode / Codex 共用）。
+    // 过期行（重置时刻已过）不代表当前额度：既不能拿去报限流，也不能取最小值，
+    // 只有全部窗口都过期时才显示「待确认」。
+    function summarizeLiveRows(rows, now) {
+      const fresh = rows.filter(function (r) {
+        return r.stale !== true && typeof r.remain === 'number';
+      });
+      const allStale = fresh.length === 0;
+      let quotaPct = null;
+      let status = 'pending';
+      if (!allStale) {
+        let worst = fresh[0];
+        for (let i = 1; i < fresh.length; i += 1) {
+          if (fresh[i].remain < worst.remain) worst = fresh[i];
+        }
+        quotaPct = Math.round(worst.remain);
+        if (worst.rateLimited) status = 'limited';
+        else if (worst.remain > GREEN) status = 'ok';
+        else if (worst.remain >= AMBER) status = 'caution';
+        else status = 'low';
+      }
+      // 下一次重置：取各窗口里最近的未来时刻
+      let nextAt = null;
+      for (let i = 0; i < rows.length; i += 1) {
+        const at = rows[i].resetAt;
+        if (at && at > now && (nextAt === null || at < nextAt)) nextAt = at;
+      }
+      return { status: status, quotaPct: quotaPct, nextAt: nextAt, allStale: allStale };
     }
 
     // ---- 状态存取（带校验与 v1 迁移）----
@@ -320,10 +350,17 @@ window.__ModuleLoader__.load({
         const rows = [];
         for (let j = 0; j < POOL_WINDOWS.length; j += 1) {
           const wk = POOL_WINDOWS[j][0];
+          const calibratedAt = src[wk + 'CalibratedAt'];
           let remain = src[wk];
           let at = src[wk + 'At'];
-          let source = null;
+          if (typeof at === 'string') {
+            const parsedAt = Date.parse(at);
+            at = Number.isFinite(parsedAt) ? parsedAt : null;
+          }
+          let source = remain === null ? null : 'manual';
           let stale = false;
+          // 手动值也带重置时刻：已知且已过，就是过期，不能继续显示成有效额度
+          if (remain !== null && at && at <= now) stale = true;
           // 该窗口的实时候选值：优先新结构（按窗口分），兼容旧的扁平结构（只有 5 小时）
           let cand = null;
           if (livePool) {
@@ -334,25 +371,28 @@ window.__ModuleLoader__.load({
           }
           if (cand) {
             if (cand.stale === true) {
-              // 来源已过期（重置时刻已过），不覆盖手动值，只记一笔「待确认」
-              stale = remain === null;
+              // 来源已过期（重置时刻已过），不覆盖有效手动值，只记一笔「待确认」
+              if (remain === null) stale = true;
             } else {
               const liveAt = cand.resetsAt ? Date.parse(cand.resetsAt) : null;
-              const calibratedAt = src[wk + 'CalibratedAt'];
-              // 只在「用户校准时刻晚于这次采样时刻」时让手动值赢；重置时刻不参与比较
-              const manualWins = !!(calibratedAt && cand.at && calibratedAt > cand.at);
+              // 只在「用户校准时刻晚于这次采样时刻」且手动值本身没过期时让手动值赢
+              const manualWins = !stale && !!(calibratedAt && cand.at && calibratedAt > cand.at);
               if (!manualWins) {
                 remain = Math.round(cand.remainPct * 10) / 10;
                 at = liveAt;
                 source = cand.source || 'ide';
+                stale = false;
                 if (source === 'cli') hasCli = true;
                 else hasCached = true;
               }
             }
           }
-          if (stale) staleWindows += 1;
-          if (remain !== null && (poolQuota === null || remain < poolQuota)) poolQuota = remain;
-          if (at && at > now && (poolNextAt === null || at < poolNextAt)) poolNextAt = at;
+          if (stale) {
+            staleWindows += 1;
+          } else {
+            if (remain !== null && (poolQuota === null || remain < poolQuota)) poolQuota = remain;
+            if (at && at > now && (poolNextAt === null || at < poolNextAt)) poolNextAt = at;
+          }
           rows.push({ key: wk, label: POOL_WINDOWS[j][1], remain: remain, resetAt: at, source: source, stale: stale });
         }
         pools.push({ key: key, label: GEMINI_POOLS[i][1], rows: rows });
@@ -1156,27 +1196,10 @@ window.__ModuleLoader__.load({
         const rows = liveBySub[meta.id];
         if (!rows) return { meta: meta, result: base };
 
-        let worst = rows[0];
-        let allStale = true;
-        for (let i = 0; i < rows.length; i += 1) {
-          if (rows[i].stale !== true) allStale = false;
-        }
-        for (let i = 1; i < rows.length; i += 1) {
-          if (rows[i].remain < worst.remain) worst = rows[i];
-        }
-        let status;
-        if (allStale) status = 'pending';
-        else if (worst.rateLimited) status = 'limited';
-        else if (worst.remain > GREEN) status = 'ok';
-        else if (worst.remain >= AMBER) status = 'caution';
-        else status = 'low';
-
-        // 下一次重置：取各窗口里最近的未来时刻
-        let nextAt = null;
-        for (let i = 0; i < rows.length; i += 1) {
-          const at = rows[i].resetAt;
-          if (at && at > now && (nextAt === null || at < nextAt)) nextAt = at;
-        }
+        // 汇总只看还有效的窗口：过期的那条（重置时刻已过）不能代表当前额度
+        const sum = summarizeLiveRows(rows, now);
+        const status = sum.status;
+        const nextAt = sum.nextAt;
         const isCodex = meta.id === 'chatgpt-plus';
         // Codex 的时效用「源快照采样时刻」，不是 Host 刚读文件的时刻
         const codexSampledAt = isCodex && codex.data && codex.data.sampledAt
@@ -1187,7 +1210,7 @@ window.__ModuleLoader__.load({
           meta: meta,
           result: Object.assign({}, base, {
             status: status,
-            quotaPct: allStale ? null : Math.round(worst.remain),
+            quotaPct: sum.quotaPct,
             live: true,
             liveRows: rows,
             liveFetchedAt: isCodex ? (codexSampledAt || codex.fetchedAt) : live.fetchedAt,
