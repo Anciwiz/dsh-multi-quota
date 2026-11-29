@@ -557,10 +557,9 @@ function cliWindowOf(bucket) {
   // 禁用、缺失、null 一律视为「无数据」：绝不当成 0%，否则会误报成额度耗尽
   if (bucket.disabled === true) return null
   const rawFraction = bucket.remaining_fraction
-  if (rawFraction === null || rawFraction === undefined || rawFraction === '') return null
-  // 布尔值不是比例：true/false 转成数值会变成 100% / 0%，必须拒掉
-  if (typeof rawFraction === 'boolean') return null
-  const fraction = Number(rawFraction)
+  // CLI 契约里这是数值；Number() 会把 [] 和 " " 变成 0，从而误报「额度耗尽」
+  if (typeof rawFraction !== 'number') return null
+  const fraction = rawFraction
   // 越界值拒绝（保留真正的 0：用户确实用光了）
   if (!Number.isFinite(fraction) || fraction < 0 || fraction > 1) return null
   const remainPct = Math.round(Math.min(1, Math.max(0, fraction)) * 1000) / 10

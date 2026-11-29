@@ -189,11 +189,14 @@ window.__ModuleLoader__.load({
       let status = 'pending';
       if (!allStale) {
         let worst = fresh[0];
+        let limited = fresh[0].rateLimited === true;
         for (let i = 1; i < fresh.length; i += 1) {
           if (fresh[i].remain < worst.remain) worst = fresh[i];
+          if (fresh[i].rateLimited === true) limited = true;
         }
         quotaPct = Math.round(worst.remain);
-        if (worst.rateLimited) status = 'limited';
+        // 限流和剩余比例分开看：某窗口明确限流、但另一窗口剩得更多时，仍然是限流
+        if (limited) status = 'limited';
         else if (worst.remain > GREEN) status = 'ok';
         else if (worst.remain >= AMBER) status = 'caution';
         else status = 'low';
@@ -205,6 +208,22 @@ window.__ModuleLoader__.load({
         if (at && at > now && (nextAt === null || at < nextAt)) nextAt = at;
       }
       return { status: status, quotaPct: quotaPct, nextAt: nextAt, allStale: allStale };
+    }
+
+    // 拖动滑杆写入手动值。顺带清掉「已经过期」的重置时刻：
+    // 否则用户在新窗口里拖出 65%，旧的重置时间还在，新值会立刻被判过期、只显示「待确认」。
+    // 仍然有效的重置时刻保留，不动它。
+    function manualPatch(cur, winKey, v, now) {
+      const patch = {};
+      patch[winKey] = v;
+      patch[winKey + 'CalibratedAt'] = now;
+      let prevAt = cur ? cur[winKey + 'At'] : null;
+      if (typeof prevAt === 'string') {
+        const parsed = Date.parse(prevAt);
+        prevAt = Number.isFinite(parsed) ? parsed : null;
+      }
+      if (typeof prevAt === 'number' && prevAt <= now) patch[winKey + 'At'] = null;
+      return patch;
     }
 
     // ---- 状态存取（带校验与 v1 迁移）----
@@ -1345,10 +1364,11 @@ window.__ModuleLoader__.load({
           editing: editing === e.meta.id,
           onToggleEditing: function () { setEditing(editing === e.meta.id ? null : e.meta.id); },
           onSetPool: function (poolKey, winKey, v) {
-            const patch = {};
-            patch[winKey] = v;
-            patch[winKey + 'CalibratedAt'] = Date.now();
-            patchPools(poolKey, patch);
+            const cur = state.subs[e.meta.id] && state.subs[e.meta.id].pools
+              && state.subs[e.meta.id].pools[poolKey]
+              ? state.subs[e.meta.id].pools[poolKey]
+              : null;
+            patchPools(poolKey, manualPatch(cur, winKey, v, Date.now()));
           },
           onResetPool: function (poolKey, winKey) {
             const now = Date.now();
