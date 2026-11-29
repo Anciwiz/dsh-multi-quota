@@ -17,7 +17,7 @@
  * 数据仅存本机 localStorage；不读取、不展示任何 Token / Cookie。
  */
 window.__ModuleLoader__.load({
-  id: 'dsh-quota-monitor',
+  id: 'dsh-multi-quota',
   factory(require) {
     const React = require('react');
     const h = React.createElement;
@@ -32,7 +32,7 @@ window.__ModuleLoader__.load({
     const AMBER = 20;
     const GREEN = 40;
     const CALIBRATION_PRESETS = [100, 75, 50, 25, 10];
-    const ROOT_ATTR = 'data-dsh-quota-monitor-root';
+    const ROOT_ATTR = 'data-dsh-multi-quota-root';
 
     // 官方用量接口：由插件 Host 半在本机同源转发，密钥不出 Host 进程
     const LIVE_ROUTE = '/quota-monitor/usage';
@@ -1187,7 +1187,7 @@ window.__ModuleLoader__.load({
         type: 'button',
         onClick: function () { setExpanded(!expanded); },
         'aria-expanded': expanded ? 'true' : 'false',
-        'aria-controls': 'dsh-quota-monitor-panel',
+        'aria-controls': 'dsh-multi-quota-panel',
         title: expanded ? '收起额度监控面板' : '展开额度监控面板',
         style: {
           display: 'flex', alignItems: 'center', gap: 8, minHeight: 36,
@@ -1264,7 +1264,7 @@ window.__ModuleLoader__.load({
       });
 
       const panel = expanded ? h('div', {
-        id: 'dsh-quota-monitor-panel',
+        id: 'dsh-multi-quota-panel',
         role: 'region',
         'aria-label': '多订阅额度监控面板',
         style: {
@@ -1336,7 +1336,7 @@ window.__ModuleLoader__.load({
         ctx.slots.inject('shell.overlay', function () {
           return ctx.slots.register({
             name: 'shell.overlay',
-            id: 'dsh-quota-monitor',
+            id: 'dsh-multi-quota',
             order: 500,
             label: '多订阅额度监控',
           }, QuotaMonitorPanel);

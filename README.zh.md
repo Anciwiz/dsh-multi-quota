@@ -1,4 +1,4 @@
-# 多订阅额度监控 · dsh-quota-monitor
+# 多订阅额度监控 · dsh-multi-quota
 
 一个挂在 DeepSeek Harness `shell.overlay` 右上角的**可折叠悬浮胶囊**，点开是三家订阅的额度矩阵。全中文，纯本地只读探测。
 
@@ -33,7 +33,7 @@ Gemini 还带两级兜底：CLI 不可用时读 Antigravity IDE 的本地快照�
 **方式二：Git**
 
 ```
-插件 → 添加插件 → 填 git+https://github.com/Anciwiz/dsh-quota-monitor.git#<commit>
+插件 → 添加插件 → 填 git+https://github.com/Anciwiz/dsh-multi-quota.git#<commit>
 ```
 
 **方式三：走插件索引（发现标签页）**
@@ -41,7 +41,7 @@ Gemini 还带两级兜底：CLI 不可用时读 Antigravity IDE 的本地快照�
 在「插件 → 发现 → 添加索引源」里填入本仓库的索引地址：
 
 ```
-https://raw.githubusercontent.com/Anciwiz/dsh-quota-monitor/main/market/index.json
+https://raw.githubusercontent.com/Anciwiz/dsh-multi-quota/main/market/index.json
 ```
 
 ## 配置

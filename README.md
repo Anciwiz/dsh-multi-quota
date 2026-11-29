@@ -1,4 +1,4 @@
-# dsh-quota-monitor
+# dsh-multi-quota
 
 A collapsible floating capsule for [DeepSeek Harness](https://github.com/deepseek-ai) that shows the remaining quota of three AI subscriptions side by side.
 
@@ -26,13 +26,13 @@ Plugins → Add plugin → local directory (this repository)
 or via git:
 
 ```
-git+https://github.com/Anciwiz/dsh-quota-monitor.git#<commit>
+git+https://github.com/Anciwiz/dsh-multi-quota.git#<commit>
 ```
 
 or through a plugin index (`Plugins → Discover → Add index source`):
 
 ```
-https://raw.githubusercontent.com/Anciwiz/dsh-quota-monitor/main/market/index.json
+https://raw.githubusercontent.com/Anciwiz/dsh-multi-quota/main/market/index.json
 ```
 
 ## Configuration

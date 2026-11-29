@@ -98,7 +98,7 @@ function requestJson(url, key) {
         headers: {
           authorization: 'Bearer ' + key,
           accept: 'application/json',
-          'user-agent': 'dsh-quota-monitor/1.3',
+          'user-agent': 'dsh-multi-quota/1.3',
         },
         timeout: TIMEOUT_MS,
       },
@@ -597,7 +597,7 @@ function parseCliUsage(payload) {
 async function fetchGeminiCli() {
   const exe = await resolveAgyPath()
   if (!exe) throw new Error('cli-not-found')
-  const logFile = join(tmpdir(), 'dsh-quota-monitor-agy-' + Date.now() + '.log')
+  const logFile = join(tmpdir(), 'dsh-multi-quota-agy-' + Date.now() + '.log')
   const { stdout } = await execFileAsync(
     exe,
     ['-p', '/usage', '--output-format', 'json', '--print-timeout', '60s', '--log-file', logFile],
