@@ -155,28 +155,36 @@ window.__ModuleLoader__.load({
       return rows.length ? rows : null;
     }
 
-    // Codex 快照 → 展示行；usedPct 同样是「已用」
+    // Codex 快照 → 展示行；usedPct 同样是「已用」。
+    // 快照是「上一次请求时」写下的，重置时刻已过就说明这份读数过期了，不能继续拿它报限流。
     function buildCodexRows(codex) {
       if (!codex || codex.status !== 'ok' || !codex.data) return null;
+      const now = Date.now();
       const rows = [];
       for (let i = 0; i < CODEX_LABELS.length; i += 1) {
         const win = codex.data[CODEX_LABELS[i][0]];
         if (!win || typeof win.usedPct !== 'number') continue;
+        const resetAt = win.resetsAt ? Date.parse(win.resetsAt) : null;
         rows.push({
           key: CODEX_LABELS[i][0],
           label: CODEX_LABELS[i][1],
           remain: clamp(100 - win.usedPct, 0, 100),
-          resetAt: win.resetsAt ? Date.parse(win.resetsAt) : null,
+          resetAt: resetAt,
           rateLimited: win.usedPct >= 100,
+          stale: !!(resetAt && resetAt <= now),
         });
       }
       return rows.length ? rows : null;
     }
 
     // ---- 状态存取（带校验与 v1 迁移）----
-    // fiveHManualAt = 用户亲手校准「5 小时」那一行的时刻；比 IDE 快照更新时以手动值为准
+    // fiveHAt / weeklyAt = 该窗口的「重置时刻」；fiveHCalibratedAt / weeklyCalibratedAt = 用户亲手校准的时刻。
+    // 两者必须分开：拿重置时刻去和采样时间比大小，会让手动校准永远输给旧读数。
     function emptyPool() {
-      return { fiveH: null, fiveHAt: null, weekly: null, weeklyAt: null, fiveHManualAt: null };
+      return {
+        fiveH: null, fiveHAt: null, fiveHCalibratedAt: null,
+        weekly: null, weeklyAt: null, weeklyCalibratedAt: null,
+      };
     }
     function emptyPools() {
       return { gemini: emptyPool(), gpt: emptyPool() };
@@ -200,7 +208,10 @@ window.__ModuleLoader__.load({
       out.fiveHAt = positiveNumber(raw.fiveHAt);
       out.weekly = pctNumber(raw.weekly);
       out.weeklyAt = positiveNumber(raw.weeklyAt);
-      out.fiveHManualAt = positiveNumber(raw.fiveHManualAt);
+      // 旧版本只记了 fiveHManualAt，迁移成 5 小时窗口的校准时刻
+      out.fiveHCalibratedAt = positiveNumber(raw.fiveHCalibratedAt) || positiveNumber(raw.fiveHManualAt);
+      out.weeklyCalibratedAt = positiveNumber(raw.weeklyCalibratedAt);
+      // 没有校准时刻却有数值：退回 v1 迁移时刻，避免旧数据被当成「刚校准」
       return out;
     }
     function normalizeSub(raw) {
@@ -301,6 +312,7 @@ window.__ModuleLoader__.load({
       let poolNextAt = null;
       let hasCached = false;
       let hasCli = false;
+      let staleWindows = 0;
       for (let i = 0; i < GEMINI_POOLS.length; i += 1) {
         const key = GEMINI_POOLS[i][0];
         const src = st.pools && st.pools[key] ? st.pools[key] : emptyPool();
@@ -311,6 +323,7 @@ window.__ModuleLoader__.load({
           let remain = src[wk];
           let at = src[wk + 'At'];
           let source = null;
+          let stale = false;
           // 该窗口的实时候选值：优先新结构（按窗口分），兼容旧的扁平结构（只有 5 小时）
           let cand = null;
           if (livePool) {
@@ -320,22 +333,27 @@ window.__ModuleLoader__.load({
             }
           }
           if (cand) {
-            const liveAt = cand.resetsAt ? Date.parse(cand.resetsAt) : null;
-            const manualAt = src[wk + 'At'];
-            const stillValid = !liveAt || liveAt > now;
-            const manualWins = !!(manualAt && cand.at && manualAt > cand.at);
-            // 实时值的重置时刻已过、或用户刚刚手动改过 => 退回手动值
-            if (stillValid && !manualWins) {
-              remain = Math.round(cand.remainPct * 10) / 10;
-              at = liveAt;
-              source = cand.source || 'ide';
-              if (source === 'cli') hasCli = true;
-              else hasCached = true;
+            if (cand.stale === true) {
+              // 来源已过期（重置时刻已过），不覆盖手动值，只记一笔「待确认」
+              stale = remain === null;
+            } else {
+              const liveAt = cand.resetsAt ? Date.parse(cand.resetsAt) : null;
+              const calibratedAt = src[wk + 'CalibratedAt'];
+              // 只在「用户校准时刻晚于这次采样时刻」时让手动值赢；重置时刻不参与比较
+              const manualWins = !!(calibratedAt && cand.at && calibratedAt > cand.at);
+              if (!manualWins) {
+                remain = Math.round(cand.remainPct * 10) / 10;
+                at = liveAt;
+                source = cand.source || 'ide';
+                if (source === 'cli') hasCli = true;
+                else hasCached = true;
+              }
             }
           }
+          if (stale) staleWindows += 1;
           if (remain !== null && (poolQuota === null || remain < poolQuota)) poolQuota = remain;
           if (at && at > now && (poolNextAt === null || at < poolNextAt)) poolNextAt = at;
-          rows.push({ key: wk, label: POOL_WINDOWS[j][1], remain: remain, resetAt: at, source: source });
+          rows.push({ key: wk, label: POOL_WINDOWS[j][1], remain: remain, resetAt: at, source: source, stale: stale });
         }
         pools.push({ key: key, label: GEMINI_POOLS[i][1], rows: rows });
       }
@@ -349,7 +367,7 @@ window.__ModuleLoader__.load({
       let status;
       if (st.limitedAt !== null && coolRemainingMs > 0) status = 'limited';
       else if (st.limitedAt !== null || windowEnded) status = 'pending';
-      else if (quotaPct === null) status = 'unknown';
+      else if (quotaPct === null) status = staleWindows > 0 ? 'pending' : 'unknown';
       else if (quotaPct > GREEN) status = 'ok';
       else if (quotaPct >= AMBER) status = 'caution';
       else status = 'low';
@@ -363,6 +381,7 @@ window.__ModuleLoader__.load({
         pools: pools,
         geminiCached: hasCached,
         geminiCli: hasCli,
+        staleWindows: staleWindows,
       };
     }
 
@@ -424,10 +443,13 @@ window.__ModuleLoader__.load({
 
     // 分池额度的一行：标签 + 进度条 + 重置时刻（编辑态额外给滑杆与「归位」）
     function PoolRow(props) {
+      const stale = props.stale === true;
       const remain = props.remain;
-      const tone = remain === null
-        ? 'var(--dsw-alias-state-idle-primary)'
-        : remain > GREEN ? STATUS.ok.token : remain >= AMBER ? STATUS.caution.token : STATUS.low.token;
+      const tone = stale
+        ? 'var(--dsw-alias-state-warn-primary)'
+        : remain === null
+          ? 'var(--dsw-alias-state-idle-primary)'
+          : remain > GREEN ? STATUS.ok.token : remain >= AMBER ? STATUS.caution.token : STATUS.low.token;
       const parts = [
         h('div', {
           key: 'head',
@@ -440,15 +462,17 @@ window.__ModuleLoader__.load({
             props.label,
             h(SourceBadge, { source: props.source })),
           h('span', { style: { fontSize: 12, fontWeight: 600, color: tone } },
-            remain === null ? '—' : '剩 ' + remain + '%'),
+            stale ? '待确认' : remain === null ? '—' : '剩 ' + remain + '%'),
         ),
-        h(QuotaBar, { key: 'bar', pct: remain, token: tone }),
+        h(QuotaBar, { key: 'bar', pct: stale ? null : remain, token: tone }),
         h('div', {
           key: 'foot',
           style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, marginTop: 3 },
         },
-          h('span', { style: { fontSize: 10, color: 'var(--dsw-alias-label-secondary)' } },
-            props.resetAt ? fmtDayClock(props.resetAt) + ' 重置' : '重置时间未知'),
+          h('span', { style: { fontSize: 10, color: stale ? 'var(--dsw-alias-state-warn-primary)' : 'var(--dsw-alias-label-secondary)' } },
+            stale
+              ? '数据已过期，等新快照或手动校准'
+              : props.resetAt ? fmtDayClock(props.resetAt) + ' 重置' : '重置时间未知'),
           props.editing ? h('button', {
             type: 'button',
             onClick: props.onReset,
@@ -576,13 +600,16 @@ window.__ModuleLoader__.load({
       // 官方数据：直接展示三个窗口的真实剩余与重置时刻
       const liveBody = result.live ? h('div', { style: { marginTop: 9 } },
         result.liveRows.map(function (row) {
-          const tone = row.rateLimited
-            ? STATUS.limited.token
-            : row.remain > GREEN
-              ? STATUS.ok.token
-              : row.remain >= AMBER
-                ? STATUS.caution.token
-                : STATUS.low.token;
+          const stale = row.stale === true;
+          const tone = stale
+            ? 'var(--dsw-alias-state-warn-primary)'
+            : row.rateLimited
+              ? STATUS.limited.token
+              : row.remain > GREEN
+                ? STATUS.ok.token
+                : row.remain >= AMBER
+                  ? STATUS.caution.token
+                  : STATUS.low.token;
           return h('div', { key: row.key, style: { marginTop: 8 } },
             h('div', {
               style: {
@@ -590,16 +617,21 @@ window.__ModuleLoader__.load({
                 fontSize: 11, color: 'var(--dsw-alias-label-secondary)', marginBottom: 4,
               },
             },
-              h('span', null, row.label + (row.rateLimited ? ' · 限流中' : '')),
-              h('span', { style: { fontSize: 12, fontWeight: 600, color: tone } }, '剩 ' + Math.round(row.remain) + '%'),
+              h('span', null, row.label + (row.rateLimited && !stale ? ' · 限流中' : '')),
+              h('span', { style: { fontSize: 12, fontWeight: 600, color: tone } },
+                stale ? '待确认' : '剩 ' + Math.round(row.remain) + '%'),
             ),
-            h(QuotaBar, { pct: row.remain, token: tone }),
-            h('div', { style: { fontSize: 10, color: 'var(--dsw-alias-label-secondary)', marginTop: 3 } },
-              row.resetAt ? fmtDayClock(row.resetAt) + ' 重置' : '重置时间未知'),
+            h(QuotaBar, { pct: stale ? null : row.remain, token: tone }),
+            h('div', { style: { fontSize: 10, color: stale ? 'var(--dsw-alias-state-warn-primary)' : 'var(--dsw-alias-label-secondary)', marginTop: 3 } },
+              stale
+                ? '这条读数已过期（' + fmtClock(row.resetAt) + ' 就重置了），等新快照或手动校准'
+                : row.resetAt ? fmtDayClock(row.resetAt) + ' 重置' : '重置时间未知'),
           );
         }),
         h('div', { style: { fontSize: 10, color: 'var(--dsw-alias-label-secondary)', marginTop: 8 } },
-          (result.liveSource || '官方接口') + ' · ' + (result.liveFetchedAt ? fmtClock(result.liveFetchedAt) : '—') + ' 更新 · 每 60 秒自动拉取'),
+          (result.liveSource || '官方接口') + ' · ' +
+          (result.liveFetchedAt ? fmtClock(result.liveFetchedAt) : '—') +
+          (result.liveSampled ? ' 采样（不是实时，隔一阵才有新值）' : ' 更新 · 每 60 秒自动拉取')),
       ) : null;
 
       // 分池额度：优先官方 CLI（周额度也能读），其次 IDE 缓存快照，最后手动校准
@@ -628,6 +660,7 @@ window.__ModuleLoader__.load({
                 remain: row.remain,
                 resetAt: row.resetAt,
                 source: row.source,
+                stale: row.stale === true,
                 editing: props.editing,
                 onSet: function (v) { props.onSetPool(pool.key, row.key, v); },
                 onReset: function () { props.onResetPool(pool.key, row.key); },
@@ -953,13 +986,21 @@ window.__ModuleLoader__.load({
         };
       }, [tick]);
 
-      // 把两个来源合并成「每池 × 每窗口」的实时值：CLI 优先，IDE 快照兜底
+      // 把两个来源合并成「每池 × 每窗口」的实时值：CLI → IDE 快照 → 手动。
+      // 每个候选先判有效期（重置时刻已过就是过期），过期的一律不参与选择，
+      // 否则会出现「CLI 的 5h 过期了，却把仍然有效的 IDE 快照挤掉」。
       function mergePoolSources(cliState, snapState) {
+        const now = Date.now();
         const cliPools = cliState.status === 'ok' && cliState.data ? cliState.data.pools : null;
         const snapPools = snapState.status === 'ok' && snapState.data ? snapState.data.pools : null;
         const snapAt = snapState.status === 'ok' && snapState.data && snapState.data.snapshotAt
           ? Date.parse(snapState.data.snapshotAt)
           : null;
+        function fresh(cand) {
+          if (!cand || typeof cand.remainPct !== 'number') return false;
+          const resetAt = cand.resetsAt ? Date.parse(cand.resetsAt) : null;
+          return !resetAt || resetAt > now;
+        }
         const out = {};
         for (let i = 0; i < GEMINI_POOLS.length; i += 1) {
           const key = GEMINI_POOLS[i][0];
@@ -969,10 +1010,33 @@ window.__ModuleLoader__.load({
           const windows = ['fiveH', 'weekly'];
           for (let j = 0; j < windows.length; j += 1) {
             const wk = windows[j];
-            const c = cli && cli[wk] && typeof cli[wk].remainPct === 'number' ? cli[wk] : null;
-            const s = snap && typeof snap.remainPct === 'number' ? snap : null;
-            if (c) entry[wk] = { remainPct: c.remainPct, resetsAt: c.resetsAt, at: cliState.fetchedAt, source: 'cli' };
-            else if (wk === 'fiveH' && s) entry[wk] = { remainPct: s.remainPct, resetsAt: s.resetsAt, at: snapAt, source: 'ide' };
+            const c = cli && cli[wk] && typeof cli[wk].remainPct === 'number'
+              ? { remainPct: cli[wk].remainPct, resetsAt: cli[wk].resetsAt, at: cliState.fetchedAt, source: 'cli' }
+              : null;
+            // IDE 快照只有 5 小时窗口一个池值（旧结构），周额度它没有
+            const s = wk === 'fiveH' && snap && typeof snap.remainPct === 'number'
+              ? { remainPct: snap.remainPct, resetsAt: snap.resetsAt, at: snapAt, source: 'ide' }
+              : null;
+            const picked = fresh(c) ? c : fresh(s) ? s : null;
+            if (picked) {
+              entry[wk] = {
+                remainPct: picked.remainPct,
+                resetsAt: picked.resetsAt,
+                at: picked.at,
+                source: picked.source,
+                stale: false,
+              };
+            } else if (c || s) {
+              // 两个来源都过期：保留线索供界面标「待确认」，但不参与额度判定
+              const dead = c || s;
+              entry[wk] = {
+                remainPct: dead.remainPct,
+                resetsAt: dead.resetsAt,
+                at: dead.at,
+                source: dead.source,
+                stale: true,
+              };
+            }
           }
           if (entry.fiveH || entry.weekly) out[key] = entry;
         }
@@ -1093,11 +1157,16 @@ window.__ModuleLoader__.load({
         if (!rows) return { meta: meta, result: base };
 
         let worst = rows[0];
+        let allStale = true;
+        for (let i = 0; i < rows.length; i += 1) {
+          if (rows[i].stale !== true) allStale = false;
+        }
         for (let i = 1; i < rows.length; i += 1) {
           if (rows[i].remain < worst.remain) worst = rows[i];
         }
         let status;
-        if (worst.rateLimited) status = 'limited';
+        if (allStale) status = 'pending';
+        else if (worst.rateLimited) status = 'limited';
         else if (worst.remain > GREEN) status = 'ok';
         else if (worst.remain >= AMBER) status = 'caution';
         else status = 'low';
@@ -1109,15 +1178,20 @@ window.__ModuleLoader__.load({
           if (at && at > now && (nextAt === null || at < nextAt)) nextAt = at;
         }
         const isCodex = meta.id === 'chatgpt-plus';
+        // Codex 的时效用「源快照采样时刻」，不是 Host 刚读文件的时刻
+        const codexSampledAt = isCodex && codex.data && codex.data.sampledAt
+          ? Date.parse(codex.data.sampledAt)
+          : null;
 
         return {
           meta: meta,
           result: Object.assign({}, base, {
             status: status,
-            quotaPct: Math.round(worst.remain),
+            quotaPct: allStale ? null : Math.round(worst.remain),
             live: true,
             liveRows: rows,
-            liveFetchedAt: isCodex ? codex.fetchedAt : live.fetchedAt,
+            liveFetchedAt: isCodex ? (codexSampledAt || codex.fetchedAt) : live.fetchedAt,
+            liveSampled: isCodex,
             liveSource: isCodex ? 'Codex 会话快照' : '官方接口',
             windowRemainingMs: nextAt ? nextAt - now : null,
             windowEnded: false,
@@ -1250,14 +1324,15 @@ window.__ModuleLoader__.load({
           onSetPool: function (poolKey, winKey, v) {
             const patch = {};
             patch[winKey] = v;
-            if (winKey === 'fiveH') patch.fiveHManualAt = Date.now();
+            patch[winKey + 'CalibratedAt'] = Date.now();
             patchPools(poolKey, patch);
           },
           onResetPool: function (poolKey, winKey) {
+            const now = Date.now();
             const patch = {};
             patch[winKey] = 100;
-            patch[winKey + 'At'] = Date.now() + (winKey === 'fiveH' ? WINDOW_MS : WEEK_MS);
-            if (winKey === 'fiveH') patch.fiveHManualAt = Date.now();
+            patch[winKey + 'At'] = now + (winKey === 'fiveH' ? WINDOW_MS : WEEK_MS);
+            patch[winKey + 'CalibratedAt'] = now;
             patchPools(poolKey, patch);
           },
         });

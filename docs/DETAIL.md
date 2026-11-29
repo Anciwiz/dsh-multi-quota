@@ -8,7 +8,7 @@
 |------|----------|------|
 | **OpenCode Go** | 官方用量接口 `GET /inference/go/v1/usage`，由插件 Host 半在本机取回后同源转发给页面 | **实时**：5 小时滚动窗口、本周、本月三档，各带真实「已用百分比」与「重置时刻」 |
 | **ChatGPT Plus** | Codex 每轮结束时写进 `~/.codex/sessions/**/rollout-*.jsonl` 的 `rate_limits` 服务端快照 | **接近实时**：5 小时窗口与周窗口的 `used_percent` / `resets_at` 均为服务端原值，随最后一次 Codex 使用更新 |
-| **Gemini AI Pro** | 本机 Antigravity 会话库的最后写入时间 → 自动起 5 小时窗口 + 手动校准 | 半自动（Antigravity 不把额度过数值落盘） |
+| **Gemini AI Pro** | 官方 `agy` CLI 的 `/usage`（两池 × 两窗口），CLI 不可用时读 Antigravity IDE 的本地快照 | **官方 CLI 快照**：周额度与 5 小时额度都是原值，最多缓存 10 分钟；IDE 快照会滞后数小时 |
 
 ### ChatGPT Plus 的真实额度从哪来
 
@@ -31,12 +31,20 @@ Codex 在每轮对话结束时会把服务端返回的限流信息写进会话�
 - 页面每 60 秒自动向 Host 拉一次，Host 缓存 60 秒；也可点卡片上的「刷新」立即取数。
 - 官方接口不可用（无密钥 / 网络异常）时，OpenCode 卡片自动退回手动校准模式，并显示失败原因。
 
-> **注意**：只有 OpenCode Go 是官方实时数据。ChatGPT Plus 与 Gemini AI Pro 是本地估算，额度值只能由你手动校准，不会自动变化。
+> **注意**：OpenCode Go 是实时接口；Gemini 是官方 CLI 快照（10 分钟缓存，过期窗口标「待确认」）；ChatGPT Plus 是 Codex 会话里的服务端采样，只在有 Codex 活动时更新。三类数据都会带各自的采样/抓取时刻，不会假装实时。
+
+### CLI 解析与回退规则（v1.9.1）
+
+- 只认四个已知桶 ID：`gemini-weekly`、`gemini-5h`、`3p-weekly`、`3p-5h`。未知分组不会落进 Claude/GPT 池。
+- `disabled: true`、`remaining_fraction` 为 `null`/缺失、或超出 `0~1` 的值一律视为「无数据」，**不会**变成 0%；真正的 `0` 会保留。
+- 每个窗口先判有效期（`reset_time` 已过即为过期），再按 CLI → IDE 快照 → 手动的顺序取第一个有效值；都过期就标「待确认」。
+- 手动校准各自记录 `*CalibratedAt`（校准时刻）与 `*At`（重置时刻），只拿校准时刻和采样时刻比大小，手动值不会被旧读数盖掉。
+- 路由只返回预定义错误码（`cli-not-found`、`cli-invalid-json`、`cli-timeout`、`failed` 等），不把子进程 stderr 原样送到页面；CLI 每次运行使用独立临时目录，结束后整目录删除。
 
 ## 界面
 
 - **折叠态（胶囊）**：三家订阅的状态色点、OpenCode Go 的剩余百分比（取三个窗口里最低的那档）、带订阅名的最近重置倒计时。
-- **展开态**：三张订阅卡片。OpenCode 卡片显示三行真实水位；另两家显示「额度（手动校准）」与「5 小时窗口」。
+- **展开态**：三张订阅卡片。OpenCode 卡片显示三行真实水位；ChatGPT Plus 卡片显示 Codex 采样的 5 小时/周额度；Gemini 卡片按「Gemini 池 / Claude·GPT 池 × 5 小时/周」四行显示，并标注来源（官方 CLI / IDE 缓存）。
 - 点击胶囊展开，点击面板外或按 `Esc` 收起；底部可切换「右上 / 右下」停靠位置。
 
 ## 状态说明

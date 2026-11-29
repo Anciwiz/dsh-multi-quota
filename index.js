@@ -14,7 +14,7 @@
  *   - usage 结果缓存 60 秒，activity 结果缓存 20 秒。
  */
 import { readFile, readdir, stat } from 'node:fs/promises'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { execFile } from 'node:child_process'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -519,14 +519,15 @@ function configuredAgyPath() {
 
 function agyCandidates() {
   const exe = process.platform === 'win32' ? '.exe' : ''
+  const localAppData = process.env.LOCALAPPDATA || ''
   return [
     process.env.AGY_CLI_PATH || '',
     configuredAgyPath(),
     join(HOME, '.local', 'bin', 'agy' + exe),
     join(HOME, 'bin', 'agy' + exe),
-    process.platform === 'win32'
-      ? join(process.env.LOCALAPPDATA || '', 'Programs', 'agy', 'agy.exe')
-      : '',
+    // Google 官方 Windows 安装位置（antigravity.google/docs/cli/troubleshooting）
+    process.platform === 'win32' && localAppData ? join(localAppData, 'agy', 'bin', 'agy.exe') : '',
+    process.platform === 'win32' && localAppData ? join(localAppData, 'Programs', 'agy', 'agy.exe') : '',
   ]
 }
 
@@ -553,8 +554,13 @@ async function resolveAgyPath() {
 
 function cliWindowOf(bucket) {
   if (!bucket || typeof bucket !== 'object') return null
-  const fraction = Number(bucket.remaining_fraction)
-  if (!Number.isFinite(fraction)) return null
+  // 禁用、缺失、null 一律视为「无数据」：绝不当成 0%，否则会误报成额度耗尽
+  if (bucket.disabled === true) return null
+  const rawFraction = bucket.remaining_fraction
+  if (rawFraction === null || rawFraction === undefined || rawFraction === '') return null
+  const fraction = Number(rawFraction)
+  // 越界值拒绝（保留真正的 0：用户确实用光了）
+  if (!Number.isFinite(fraction) || fraction < 0 || fraction > 1) return null
   const remainPct = Math.round(Math.min(1, Math.max(0, fraction)) * 1000) / 10
   let resetsAt = null
   if (typeof bucket.reset_time === 'string') {
@@ -567,27 +573,48 @@ function cliWindowOf(bucket) {
   return { remainPct, resetsAt, window: bucket.window || null }
 }
 
+// 已知的四个桶 ID。按 ID 归类，避免未知分组被塞进 Claude/GPT 池并覆盖真实数值。
+const CLI_BUCKETS = {
+  'gemini-weekly': { pool: 'gemini', win: 'weekly' },
+  'gemini-5h': { pool: 'gemini', win: 'fiveH' },
+  '3p-weekly': { pool: 'gpt', win: 'weekly' },
+  '3p-5h': { pool: 'gpt', win: 'fiveH' },
+}
+
 function parseCliUsage(payload) {
   const data = payload && payload.command && payload.command.data
   if (!data || !Array.isArray(data.groups)) throw new Error('cli-no-usage-data')
   const pools = {}
   for (const group of data.groups) {
     if (!group || typeof group !== 'object') continue
-    const key = /gemini/i.test(String(group.name || '')) ? 'gemini' : 'gpt'
+    const groupName = String(group.name || '')
+    const groupPool = /gemini/i.test(groupName)
+      ? 'gemini'
+      : /(claude|gpt|3p)/i.test(groupName)
+        ? 'gpt'
+        : null
     const buckets = Array.isArray(group.buckets) ? group.buckets : []
-    const pool = {}
     for (const bucket of buckets) {
-      const id = String((bucket && bucket.id) || '')
-      const win = bucket && bucket.window
-      if (win === 'weekly' || /weekly/i.test(id)) pool.weekly = cliWindowOf(bucket)
-      else if (win === '5h' || /5h/i.test(id)) pool.fiveH = cliWindowOf(bucket)
-    }
-    if (pool.weekly || pool.fiveH) {
-      pools[key] = {
-        name: String(group.name || key),
-        weekly: pool.weekly || null,
-        fiveH: pool.fiveH || null,
+      if (!bucket || typeof bucket !== 'object') continue
+      const id = String(bucket.id || '')
+      let target = CLI_BUCKETS[id] || null
+      // 只有在分组归属明确、且 window 字段明确时才接受未知 ID，绝不默认归到 gpt
+      if (!target) {
+        if (!groupPool) continue
+        if (bucket.window === 'weekly') target = { pool: groupPool, win: 'weekly' }
+        else if (bucket.window === '5h') target = { pool: groupPool, win: 'fiveH' }
+        else continue
       }
+      const value = cliWindowOf(bucket)
+      if (!value) continue
+      if (!pools[target.pool]) {
+        pools[target.pool] = {
+          name: groupName || target.pool,
+          weekly: null,
+          fiveH: null,
+        }
+      }
+      pools[target.pool][target.win] = value
     }
   }
   if (!Object.keys(pools).length) throw new Error('cli-no-quota')
@@ -597,20 +624,45 @@ function parseCliUsage(payload) {
 async function fetchGeminiCli() {
   const exe = await resolveAgyPath()
   if (!exe) throw new Error('cli-not-found')
-  const logFile = join(tmpdir(), 'dsh-multi-quota-agy-' + Date.now() + '.log')
-  const { stdout } = await execFileAsync(
-    exe,
-    ['-p', '/usage', '--output-format', 'json', '--print-timeout', '60s', '--log-file', logFile],
-    { timeout: CLI_TIMEOUT_MS, windowsHide: true, maxBuffer: 4 * 1024 * 1024 },
-  )
-  let parsed
+  // 每次调用给一个独立临时目录：CLI 的日志与崩溃报告都落在这里，
+  // 无论成功、超时还是失败都整目录删掉，既避免沙盒写权限问题，也不留痕迹。
+  const workDir = mkdtempSync(join(tmpdir(), 'dsh-multi-quota-agy-'))
+  const logFile = join(workDir, 'agy.log')
   try {
-    parsed = JSON.parse(String(stdout || '').trim())
-  } catch (err) {
-    throw new Error('cli-invalid-json')
+    const { stdout } = await execFileAsync(
+      exe,
+      ['-p', '/usage', '--output-format', 'json', '--print-timeout', '60s', '--log-file', logFile],
+      {
+        timeout: CLI_TIMEOUT_MS,
+        windowsHide: true,
+        maxBuffer: 4 * 1024 * 1024,
+        env: Object.assign({}, process.env, { AGY_LOG_DIR: workDir }),
+      },
+    )
+    let parsed
+    try {
+      parsed = JSON.parse(String(stdout || '').trim())
+    } catch (err) {
+      throw new Error('cli-invalid-json')
+    }
+    if (parsed && parsed.status && parsed.status !== 'SUCCESS') throw new Error('cli-status-' + parsed.status)
+    return parseCliUsage(parsed)
+  } finally {
+    try {
+      rmSync(workDir, { recursive: true, force: true })
+    } catch (err) {
+      /* 清理失败不影响结果 */
+    }
   }
-  if (parsed && parsed.status && parsed.status !== 'SUCCESS') throw new Error('cli-status-' + parsed.status)
-  return parseCliUsage(parsed)
+}
+
+// 只回传预定义错误码：execFile 的 message 里可能带子进程 stderr（路径、账号信息），
+// 不能原样送到页面。
+function errorCode(err) {
+  const message = String((err && err.message) || '')
+  if (/^[a-z][a-z0-9-]{0,40}$/.test(message)) return message
+  if (err && err.killed) return 'cli-timeout'
+  return 'failed'
 }
 
 function loadGeminiCli() {
@@ -659,7 +711,7 @@ export function apply(ctx) {
           }
           sendJson(res, { ok: true, fetchedAt: usageCache.at, data: usageCache.payload })
         } catch (err) {
-          sendJson(res, { ok: false, error: String((err && err.message) || err) })
+          sendJson(res, { ok: false, error: errorCode(err) })
         }
       },
     }),
@@ -683,7 +735,7 @@ export function apply(ctx) {
           }
           sendJson(res, { ok: true, fetchedAt: activityCache.at, data: activityCache.payload })
         } catch (err) {
-          sendJson(res, { ok: false, error: String((err && err.message) || err) })
+          sendJson(res, { ok: false, error: errorCode(err) })
         }
       },
     }),
@@ -707,7 +759,7 @@ export function apply(ctx) {
           }
           sendJson(res, { ok: true, fetchedAt: codexCache.at, data: codexCache.payload })
         } catch (err) {
-          sendJson(res, { ok: false, error: String((err && err.message) || err) })
+          sendJson(res, { ok: false, error: errorCode(err) })
         }
       },
     }),
@@ -727,7 +779,7 @@ export function apply(ctx) {
           const cache = await loadGeminiSnapshot()
           sendJson(res, { ok: true, fetchedAt: cache.at, data: cache.payload })
         } catch (err) {
-          sendJson(res, { ok: false, error: String((err && err.message) || err) })
+          sendJson(res, { ok: false, error: errorCode(err) })
         }
       },
     }),
@@ -747,7 +799,7 @@ export function apply(ctx) {
           const cache = await loadGeminiCli()
           sendJson(res, { ok: true, fetchedAt: cache.at, data: cache.payload })
         } catch (err) {
-          sendJson(res, { ok: false, error: String((err && err.message) || err) })
+          sendJson(res, { ok: false, error: errorCode(err) })
         }
       },
     }),

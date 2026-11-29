@@ -9,7 +9,7 @@
 | 订阅 | 5 小时 | 周 / 月 | 数据来源 |
 |---|---|---|---|
 | **OpenCode Go** | 实时 | 周、月均实时 | 官方用量接口 `opencode.ai/.../go/v1/usage`（Host 进程带密钥请求，密钥不出进程） |
-| **ChatGPT Plus** | 实时快照 | 周额度快照 | 本机 Codex 会话里保存的服务端 `rate_limits` |
+| **ChatGPT Plus** | Codex 采样 | Codex 采样 | 本机 Codex 会话里保存的服务端 `rate_limits`（只在有 Codex 活动时更新） |
 | **Gemini AI Pro** | 实时 | 实时 | 官方 Antigravity CLI `agy -p "/usage"`，两个池分开算 |
 
 Gemini 还带两级兜底：CLI 不可用时读 Antigravity IDE 的本地快照（`state.vscdb` 的 protobuf 解码），再不可用就退回手动校准。
@@ -20,7 +20,7 @@ Gemini 还带两级兜底：CLI 不可用时读 Antigravity IDE 的本地快照�
 - **展开态**：`订阅 × 模型层级 × 剩余进度条 × 重置时刻（HH:mm + 剩余分钟）`。
 - **三色阈值**：>40% 绿、20%~40% 琥珀（提示分流）、<20% 或限流中 红（高亮仍可用的替代计划）。
 - **手动校准**：每家都有「启动 5h 计时 / 标记偏低 / 重置计时器」，额度滑杆 1% 精度。
-- **刷新**：手动点「刷新」，后台每 60 秒拉一次接口（Gemini CLI 侧 Host 缓存 10 分钟）。
+- **刷新**：手动点「刷新」立即重拉，后台每 60 秒拉一次。Gemini 的 CLI 抓取在 Host 侧最多缓存 10 分钟，所以刷新不一定触发新的 CLI 调用；过期窗口会标「待确认」，不会拿旧数字冒充当前额度。
 
 ## 安装
 
@@ -48,7 +48,7 @@ https://raw.githubusercontent.com/Anciwiz/dsh-multi-quota/main/market/index.json
 
 | 项 | 说明 |
 |---|---|
-| `AGY_CLI_PATH` | Antigravity CLI 可执行文件路径。不填则按 `~/.dsh/quota-monitor.json` 的 `agyPath` → `~/.local/bin/agy` → `~/bin/agy` → `PATH` 顺序查找 |
+| `AGY_CLI_PATH` | Antigravity CLI 可执行文件路径。不填则按 `~/.dsh/quota-monitor.json` 的 `agyPath` → `~/.local/bin/agy` → `~/bin/agy` → `%LOCALAPPDATA%\agy\bin\agy.exe`（Google 官方 Windows 安装位置）→ `PATH` 顺序查找 |
 | `~/.dsh/quota-monitor.json` | 可选，形如 `{ "agyPath": "C:\\path\\to\\agy.exe" }` |
 | `OPENCODE_GO_API_KEY` | OpenCode Go 密钥。不填则从 `~/.dsh/.credentials.yaml` 读取 |
 
@@ -64,7 +64,8 @@ https://raw.githubusercontent.com/Anciwiz/dsh-multi-quota/main/market/index.json
 ## 已知限制
 
 - 优先支持 **Windows**（路径与 `where.exe` 查找），macOS / Linux 的 CLI 查找路径已兼顾但未实测。
-- Codex 的额度快照只在**有会话活动**时刷新，长期不用的数字会停在最后一次。
+- Codex 的额度快照只在**有会话活动**时刷新，长期不用的数字会停在最后一次；重置时刻已过的读数会标「待确认」，不再参与限流判断。
+- ChatGPT 卡片读的是 **Codex** 的配额快照（本机没有独立的 ChatGPT 桌面端）。
 - `agy` 每次调用约 5 秒并会拉起本地语言服务器，所以 Host 侧做了 10 分钟缓存。
 
 ## 许可
