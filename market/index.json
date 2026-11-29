@@ -1,0 +1,75 @@
+{
+    "format":  1,
+    "title":  {
+                  "en":  "dsh-quota-monitor",
+                  "zh":  "多订阅额度监控"
+              },
+    "description":  {
+                        "en":  "Index of dsh-quota-monitor, a multi-subscription AI quota monitor for DeepSeek Harness",
+                        "zh":  "dsh-quota-monitor 的插件索引：DeepSeek Harness 多订阅 AI 额度监控"
+                    },
+    "metadata":  {
+                     "categories":  {
+                                        "monitoring":  {
+                                                           "title":  {
+                                                                         "en":  "Monitoring",
+                                                                         "zh":  "监控"
+                                                                     }
+                                                       }
+                                    },
+                     "labels":  {
+                                    "quota":  {
+                                                  "title":  {
+                                                                "en":  "Quota",
+                                                                "zh":  "额度"
+                                                            }
+                                              },
+                                    "overlay":  {
+                                                    "title":  {
+                                                                  "en":  "Overlay",
+                                                                  "zh":  "悬浮层"
+                                                              }
+                                                }
+                                }
+                 },
+    "plugins":  [
+                    {
+                        "name":  "dsh-quota-monitor",
+                        "title":  {
+                                      "en":  "Multi-subscription quota monitor",
+                                      "zh":  "多订阅额度监控"
+                                  },
+                        "description":  {
+                                            "en":  "Collapsible overlay capsule showing OpenCode Go, ChatGPT Plus and Gemini AI Pro quota and reset countdowns.",
+                                            "zh":  "右上角悬浮胶囊，展示 OpenCode Go、ChatGPT Plus、Gemini AI Pro 的额度与重置倒计时。"
+                                        },
+                        "icon":  "icons/quota-monitor.svg",
+                        "author":  "Anciwiz",
+                        "homepage":  "https://github.com/Anciwiz/dsh-quota-monitor#readme",
+                        "repository":  {
+                                           "url":  "https://github.com/Anciwiz/dsh-quota-monitor"
+                                       },
+                        "metadata":  {
+                                         "category":  "monitoring",
+                                         "labels":  [
+                                                        "quota",
+                                                        "overlay"
+                                                    ]
+                                     },
+                        "versions":  [
+                                         {
+                                             "version":  "1.9.0",
+                                             "publishTimestamp":  1795974664,
+                                             "source":  {
+                                                            "type":  "git",
+                                                            "url":  "https://github.com/Anciwiz/dsh-quota-monitor",
+                                                            "commit":  "0766d0095d76b1eb9f0f0a03fd0661bca91bf118"
+                                                        },
+                                             "engines":  {
+                                                             "dsh":  "\u003e=0.2.2-rc.5"
+                                                         }
+                                         }
+                                     ]
+                    }
+                ]
+}

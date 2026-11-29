@@ -1,0 +1,13 @@
+<svg width="36" height="36" viewBox="0 0 36 36" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Quota monitor">
+  <!-- 三个额度池的圆点 -->
+  <circle cx="11" cy="13" r="4" fill="#3fb46f"/>
+  <circle cx="18" cy="19" r="4" fill="#e0a800"/>
+  <circle cx="25" cy="13" r="4" fill="#d64545"/>
+  <!-- 环形进度刻度 -->
+  <path d="M18 6 a12 12 0 0 1 12 12" fill="none" stroke="#3fb46f" stroke-width="2" stroke-linecap="round"/>
+  <path d="M30 18 a12 12 0 0 1 -12 12" fill="none" stroke="#8a8a8a" stroke-width="2" stroke-linecap="round" opacity="0.35"/>
+  <!-- 中央时钟指针 -->
+  <path d="M18 18 L18 13" stroke="#555" stroke-width="2" stroke-linecap="round"/>
+  <path d="M18 18 L21 20" stroke="#555" stroke-width="1.6" stroke-linecap="round"/>
+  <circle cx="18" cy="18" r="1.4" fill="#555"/>
+</svg>

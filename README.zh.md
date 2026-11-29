@@ -33,7 +33,7 @@ Gemini 还带两级兜底：CLI 不可用时读 Antigravity IDE 的本地快照�
 **方式二：Git**
 
 ```
-插件 → 添加插件 → 填 git+https://github.com/<owner>/dsh-quota-monitor.git#<commit>
+插件 → 添加插件 → 填 git+https://github.com/Anciwiz/dsh-quota-monitor.git#<commit>
 ```
 
 **方式三：走插件索引（发现标签页）**
@@ -41,7 +41,7 @@ Gemini 还带两级兜底：CLI 不可用时读 Antigravity IDE 的本地快照�
 在「插件 → 发现 → 添加索引源」里填入本仓库的索引地址：
 
 ```
-https://raw.githubusercontent.com/<owner>/dsh-quota-monitor/main/market/index.json
+https://raw.githubusercontent.com/Anciwiz/dsh-quota-monitor/main/market/index.json
 ```
 
 ## 配置

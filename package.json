@@ -6,6 +6,14 @@
   "license": "MIT",
   "author": "dsh-quota-monitor contributors",
   "keywords": ["dsh", "dsh-plugin", "quota", "usage", "opencode", "gemini", "chatgpt"],
+  "homepage": "https://github.com/Anciwiz/dsh-quota-monitor#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Anciwiz/dsh-quota-monitor.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Anciwiz/dsh-quota-monitor/issues"
+  },
   "engines": {
     "dsh": ">=0.2.2-rc.5"
   },
