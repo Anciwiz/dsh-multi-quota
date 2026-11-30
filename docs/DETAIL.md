@@ -2,13 +2,13 @@
 
 右上角可折叠悬浮胶囊，帮你判断「现在该用哪家订阅」，并在收到限流后快速对齐状态。
 
-## 数据来源（v1.2）
+## 数据来源（当前实现）
 
-| 订阅 | 数据来源 | 精度 |
-|------|----------|------|
-| **OpenCode Go** | 官方用量接口 `GET /inference/go/v1/usage`，由插件 Host 半在本机取回后同源转发给页面 | **实时**：5 小时滚动窗口、本周、本月三档，各带真实「已用百分比」与「重置时刻」 |
-| **ChatGPT Plus** | Codex 每轮结束时写进 `~/.codex/sessions/**/rollout-*.jsonl` 的 `rate_limits` 服务端快照 | **接近实时**：5 小时窗口与周窗口的 `used_percent` / `resets_at` 均为服务端原值，随最后一次 Codex 使用更新 |
-| **Gemini AI Pro** | 官方 `agy` CLI 的 `/usage`（两池 × 两窗口），CLI 不可用时读 Antigravity IDE 的本地快照 | **官方 CLI 快照**：周额度与 5 小时额度都是原值，最多缓存 10 分钟；IDE 快照会滞后数小时 |
+| 订阅 | 5 小时 | 周 / 月 | 来源与精度 |
+|------|--------|---------|-----------|
+| **OpenCode Go** | 官方实时 | 周、月均实时 | `GET /quota-monitor/usage`，上游 `opencode.ai/.../go/v1/usage`（Host 进程带密钥请求，密钥不出进程） |
+| **ChatGPT Plus** | 官方快照 | 周额度快照 | `GET /quota-monitor/codex`，读 `~/.codex/sessions/**/rollout-*.jsonl` 的服务端 `rate_limits` |
+| **Gemini AI Pro** | 官方 CLI | 官方 CLI | `GET /quota-monitor/gemini-cli`（首选）→ `GET /quota-monitor/gemini`（IDE 缓存兜底）→ 手动校准 |
 
 ### ChatGPT Plus 的真实额度从哪来
 
@@ -88,8 +88,8 @@ Codex 在每轮对话结束时会把服务端返回的限流信息写进会话�
 
 ## 架构
 
-- `index.js`（Host 半）：`inject: ['webServer']`，注册 `GET /quota-monitor/usage`，用 `node:https` 请求上游，读 `process.env.OPENCODE_GO_API_KEY` 或 `~/.dsh/.credentials.yaml` 取密钥，返回 `{ ok, fetchedAt, data }`。
-- `client.js`（Client 半）：挂在 `shell.overlay` 的悬浮胶囊与面板，`fetch('/quota-monitor/usage')` 同源取数。
+- `index.js`（Host 半）：`inject: ['webServer']`，注册五条本机只读路由（详见下文「路由一览」），读 `process.env.OPENCODE_GO_API_KEY` 或 `~/.dsh/.credentials.yaml` 取密钥，统一做并发去重、过期缓存失效与短冷却强制刷新，返回 `{ ok, fetchedAt, data }`。
+- `client.js`（Client 半）：挂在 `shell.overlay` 的悬浮胶囊与面板，同源轮询上述只读路由。
 - `cordis.patch.yml`：把插件作为一行插入 profile 的插件树。
 
 ## 隐私
@@ -98,22 +98,15 @@ Codex 在每轮对话结束时会把服务端返回的限流信息写进会话�
 - 密钥只在 Host 进程内存中使用，不写日志、不回传页面。
 - 不读取、不展示任何 Token / Cookie 或凭证文件内容。
 
-## 数据来源（2026-11-30 更新，当前实现）
+## Gemini 本地解析细节
 
-| 订阅 | 5 小时 | 周 / 月 | 来源与精度 |
-|------|--------|---------|-----------|
-| OpenCode Go | 官方实时 | 周、月均实时 | `GET /quota-monitor/usage`，上游 `opencode.ai/.../go/v1/usage` |
-| ChatGPT Plus | 官方快照 | 周额度快照 | `GET /quota-monitor/codex`，读 `~/.codex/sessions/**/rollout-*.jsonl` 里的 `rate_limits` |
-| Gemini AI Pro | 官方 CLI | 官方 CLI | `GET /quota-monitor/gemini-cli`（首选）→ `GET /quota-monitor/gemini`（IDE 缓存兜底）→ 手动校准 |
-
-Gemini 这条路由只做只读解码：`state.vscdb` 的 `ItemTable` 里 key 为
+Gemini IDE 快照路由只做只读解码：`state.vscdb` 的 `ItemTable` 里 key 为
 `antigravityUnifiedStateSync.userStatus`，值是「base64 → protobuf 信封 → 内层 base64 → UserStatus」，
-其中 `UserStatus.33` 是模型配置列表，每项的 `.15` 带 `float32` 剩余比例与重置时间戳。
-Host 按模型名前缀分成 Gemini 池与 Claude/GPT 池，取各池最差值；结果缓存 30 秒，
-同一信封里的账号名与邮箱不读、不外传。该快照只在 IDE 打开并同步时更新，
-所以界面上标「IDE 缓存」，重置时刻已过期的记录会自动退回手动校准值。
+其中 `UserStatus.33` 是模型配置列表，每项的 `.15` 带显式 `float32` 剩余比例与重置时间戳（省略比例字段时不猜测为 `0%`，按未知跳过）。
+Host 按模型名前缀分成 Gemini 池与 Claude/GPT 池，优先在未过期模型里取各池最差值并保留同条记录的重置时刻；结果缓存 30 秒，
+同一信封里的账号名与邮箱不读、不外传。本地观测时间按池追踪解码后的额度字段（`remainPct` 与 `resetsAt`），仅在对应池的额度实际变化时推进（不受同库 WAL 或同行非额度元数据变化干扰），界面上标「IDE 缓存」，重置时刻已过期的记录不再参与汇总。
 
-### Gemini 周额度与离线刷新（2026-11-30 已接通）
+### Gemini 官方 CLI 周额度与离线刷新
 
 官方 Antigravity CLI 的 `/usage` 已在本机实测通过，**Gemini 两个池的周额度与 5 小时额度都改为自动读取**。
 
@@ -127,9 +120,9 @@ Claude/GPT 池两项均 100%，`reset_time` 为 1970-01-01（表示未使用，�
 
 实现要点：
 
-- CLI 路径按 `AGY_CLI_PATH` → 协作中枢 `bin/agy.exe` → `~/.local/bin` → `~/bin` → `PATH` 顺序查找；
+- CLI 路径按 `AGY_CLI_PATH` → `~/.dsh/quota-monitor.json` 的 `agyPath` → `~/.local/bin` → `~/bin` → `%LOCALAPPDATA%\agy\bin\agy.exe` / `%LOCALAPPDATA%\Programs\agy\agy.exe` → 显式绝对路径的 `PATH` 条目（排除当前工作目录与相对路径，Windows 仅匹配 `.exe`）顺序查找；子进程仅接收白名单环境变量，不继承 `OPENCODE_GO_API_KEY` 等无关密钥；
 - `--log-file` 必须指向临时目录：CLI 默认往 `~/.gemini/antigravity-cli/log` 写，权限不足会直接退出；
-- 一次调用约 5 秒（会拉起本地语言服务器），因此 Host 侧缓存 10 分钟，不跟页面的 60 秒轮询；
+- 一次调用约 5 秒（会拉起本地语言服务器），因此 Host 侧缓存 10 分钟（有窗口跨过重置点时缩短到 60 秒后重拉，手动刷新受 15 秒冷却保护）；
 - **需要本机先交互式登录过一次 `agy`**，否则返回 `You are not logged into Antigravity`，此时路由回落 IDE 快照；
 - 优先级：官方 CLI > IDE 快照 > 手动校准；用户在校准后手动改过的值仍然覆盖自动读数（带时间戳比较）。
 
@@ -147,15 +140,15 @@ Claude/GPT 池两项均 100%，`reset_time` 为 1970-01-01（表示未使用，�
 
 五条路由都只在本机回环可达，返回 `{ ok, fetchedAt, data }` 或 `{ ok:false, error }`；错误码是固定短名，不含路径与凭证。
 
-`HEAD` 请求在拿到第一份数据之前直接回 `204`，不会为了响应头部去抓取额度；缓存热了以后 `HEAD` 与 `GET` 共用同一份缓存。除 `GET`/`HEAD` 外的其余方法回 `405`。
+`HEAD` 只做存活探测，`204` 直接结束，不加载冷缓存、也不拉起 `agy`；除 `GET`/`HEAD` 外的方法回 `405` 并带 `allow: GET, HEAD`。需要绕过缓存时用 `GET ...?force=1` 或请求头 `x-quota-force: 1`，强制刷新受 15 秒冷却保护。
 
 ## 测试
 
 ```bash
-npm test   # = node --test test/host.test.mjs test/client.test.mjs
+npm test   # = node --test test/*.test.mjs
 ```
 
-- `test/host.test.mjs`：五条路由注册、`HEAD` 冷缓存短路、非 GET/HEAD 回 405、Codex 按额度事件时间选快照并回退 mtime、Gemini 池的最低余量与重置时刻配对、CLI 窗口类型与边界、未知分桶不污染 Claude/GPT 池、错误码白名单。
-- `test/client.test.mjs`：缓存行跨过重置点标为过期、汇总忽略过期行、全部过期判「待确认」、限流标记独立聚合、CLI → IDE → 手动回退、双源过期保留 `stale` 线索、重新校准清掉过期重置时刻、旧数据字段迁移。
+- `test/host.test.mjs`（20 条）：响应脱敏（CLI 分组名、桶窗口、状态、`resetsAt`、`planType` 不外泄原始文本）、凭证 YAML 解析边界、`requestJson` 流中断、`normalizeWindow` 类型、过期时间戳、反向尾扫跨块与 UTF-8、**尾扫预算**（闲聊超过预算时保留上一条有效额度、待扫区间续扫、分割写入补全、读取失败不缓存为永久 null、跨第 6 个文件找最新）、protobuf 解码与浮点边界、池的余量与重置配对、`observeGeminiPools` 观测时间、`agy` 路径与子进程环境白名单、缓存加载器单飞与失败冷却、**HEAD 不触发冷加载**、模块注册容错。
+- `test/client.test.mjs`（9 条）：徽章显隐、剩余时长格式、过期窗口汇总与限流聚合、校准清理、CLI→IDE 回退、Gemini 状态序列（full → error → partial → full）不复活旧手动值、按池观测时间让新校准胜出、单窗口窗口过期不上聚合。
 
-两份测试都不依赖外部服务：宿主测试用假 `ctx`（只实现 `webServer.register`、`effect`、`logger`），客户端测试把纯函数段用 `new Function` 切出来跑。`node --check` 与 `git diff --check` 也应保持干净。
+两份测试都不依赖外部服务，也不需要真实的订阅或 CLI：宿主测试注入假的 `ctx` 与临时目录，客户端测试用 `new Function` 切出纯函数段。当前 **29/29 通过**，`node --check` 与 `git diff --check` 保持干净。

@@ -5,17 +5,17 @@ A collapsible floating capsule for [DeepSeek Harness](https://github.com/deepsee
 | Subscription | 5-hour window | Weekly / monthly | Source |
 |---|---|---|---|
 | **OpenCode Go** | live | live | official usage endpoint, called from the Host process |
-| **ChatGPT Plus** | live snapshot | weekly snapshot | `rate_limits` embedded in local Codex session logs |
-| **Gemini AI Pro** | live | live | official Antigravity CLI `agy -p "/usage"` (two pools) |
+| **ChatGPT Plus** | Codex snapshot | weekly snapshot | `rate_limits` embedded in local Codex session logs (refreshes only during Codex activity) |
+| **Gemini AI Pro** | CLI cache (10 min) | CLI cache (10 min) | official Antigravity CLI `agy -p "/usage"` (two pools) |
 
 Gemini falls back to the Antigravity IDE snapshot (`state.vscdb`, protobuf-decoded) and then to manual calibration.
 
 ## UI
 
-- Collapsed: three status dots, OpenCode remaining %, shortest countdown to the next reset.
+- Collapsed: three status dots, available remaining % (OpenCode / GPT / GM), and shortest countdown to the next reset.
 - Expanded: one row per subscription × model tier × window, with a progress bar and the reset time in local time.
 - Thresholds: green above 40 %, amber 20–40 %, red below 20 % or rate-limited.
-- Manual calibration with 1 %-precision sliders, and one-click 5-hour restart / mark-limited.
+- Manual calibration with 1 %-precision sliders, one-click 5-hour restart / mark-limited, and per-card refresh with short cooldown protection.
 
 ## Install
 

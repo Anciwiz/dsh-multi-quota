@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Multi-subscription AI quota monitor",
-    "description": "A collapsible floating pill in the top-right corner that shows OpenCode Go's live 5-hour, weekly and monthly remaining quota with reset times (official usage endpoint, key never leaves the host), plus local 5-hour trackers and manual calibration for ChatGPT Plus and Gemini AI Pro. Three-tier warnings, spillover hint, and direct links to each official usage page.",
+    "description": "A collapsible floating pill in the top-right corner showing remaining quota and reset times for OpenCode Go (official live endpoint, key never leaves the host), ChatGPT Plus (local Codex session snapshots), and Gemini AI Pro (official Antigravity CLI 10-minute cache with IDE snapshot and 1% manual calibration fallbacks). Three-tier warnings, spillover hints, and direct links to each official usage page.",
     "detail": "docs/DETAIL.md"
   }
 }

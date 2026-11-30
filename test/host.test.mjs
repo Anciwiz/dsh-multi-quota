@@ -1,246 +1,649 @@
-// Host 半的回归测试：路由装配、HEAD 探活、Codex 事件时间、Gemini 池配对、CLI 解析、错误码。
-// 运行：node --test test/host.test.mjs
-// 只读：不碰网络、不跑 agy 子进程、不改用户数据。
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync, mkdtempSync, mkdirSync, writeFileSync, utimesSync } from 'node:fs'
-import { join } from 'node:path'
+import { EventEmitter } from 'node:events'
+import { mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { readdir, stat, readFile } from 'node:fs/promises'
-import { apply } from '../index.js'
+import { join } from 'node:path'
+import { __test__ as host } from '../index.js'
 
-const HOST_SRC = readFileSync(new URL('../index.js', import.meta.url), 'utf8')
-
-// 内部函数没有导出，切片后用 new Function 注入依赖，避免为了测试改生产代码的导出面。
-function sliceSource(from, to) {
-  const a = HOST_SRC.indexOf(from)
-  const b = HOST_SRC.indexOf(to)
-  assert.ok(a >= 0 && b > a, `找不到切片标记：${from} / ${to}`)
-  return HOST_SRC.slice(a, b)
+function encodeVarint(value) {
+  let n = BigInt.asUintN(64, BigInt(value))
+  const bytes = []
+  do {
+    let b = Number(n & 0x7fn)
+    n >>= 7n
+    if (n !== 0n) b |= 0x80
+    bytes.push(b)
+  } while (n !== 0n)
+  return Buffer.from(bytes)
 }
 
-function extract(body, names, params = {}) {
-  const keys = Object.keys(params)
-  const factory = new Function(...keys, `${body}\nreturn { ${names.join(', ')} };`)
-  return factory(...keys.map((k) => params[k]))
+function encodeFieldBytes(field, buf) {
+  return Buffer.concat([encodeVarint((field << 3) | 2), encodeVarint(buf.length), buf])
 }
 
-function captureRoutes() {
-  const handlers = new Map()
-  const ctx = {
-    effect(fn) {
-      fn()
-      return () => {}
-    },
-    webServer: {
-      register(spec) {
-        handlers.set(spec.path, spec.handler)
-        return () => {}
-      },
-    },
-  }
-  apply(ctx)
-  return handlers
+function encodeFieldVarint(field, val) {
+  return Buffer.concat([encodeVarint((field << 3) | 0), encodeVarint(val)])
 }
 
-function mockResponse() {
-  return {
-    statusCode: 200,
-    headers: {},
-    body: '',
-    ended: false,
-    setHeader(key, value) {
-      this.headers[key.toLowerCase()] = value
-    },
-    end(chunk) {
-      this.ended = true
-      if (chunk) this.body += String(chunk)
-    },
-  }
+function encodeFieldFloat(field, num) {
+  const f = Buffer.alloc(4)
+  f.writeFloatLE(num, 0)
+  return Buffer.concat([encodeVarint((field << 3) | 5), f])
 }
 
-test('五条路由都注册上了', () => {
-  const handlers = captureRoutes()
-  assert.deepEqual([...handlers.keys()].sort(), [
-    '/quota-monitor/activity',
-    '/quota-monitor/codex',
-    '/quota-monitor/gemini',
-    '/quota-monitor/gemini-cli',
-    '/quota-monitor/usage',
-  ])
-})
-
-test('HEAD 在空缓存时回 204，不启动取数', async () => {
-  const handlers = captureRoutes()
-  const res = mockResponse()
-  const startedAt = Date.now()
-  await handlers.get('/quota-monitor/gemini-cli')({ method: 'HEAD' }, res)
-  const elapsed = Date.now() - startedAt
-  assert.equal(res.statusCode, 204)
-  assert.equal(res.body, '')
-  assert.equal(res.ended, true)
-  // 冷缓存跑 agy 要好几秒；这里必须几乎是瞬间
-  assert.ok(elapsed < 500, `HEAD 用时 ${elapsed}ms，疑似触发了取数`)
-})
-
-test('HEAD 在 OpenCode 路由同样短路', async () => {
-  const handlers = captureRoutes()
-  for (const path of ['/quota-monitor/usage', '/quota-monitor/activity', '/quota-monitor/codex', '/quota-monitor/gemini']) {
-    const res = mockResponse()
-    await handlers.get(path)({ method: 'HEAD' }, res)
-    assert.equal(res.statusCode, 204, `${path} 应回 204`)
-    assert.equal(res.body, '', `${path} 不该有 body`)
-  }
-})
-
-test('非 GET/HEAD 方法回 405 且带 JSON', async () => {
-  const handlers = captureRoutes()
-  const res = mockResponse()
-  await handlers.get('/quota-monitor/usage')({ method: 'POST' }, res)
-  assert.equal(res.statusCode, 405)
-  assert.equal(res.headers['content-type'], 'application/json; charset=utf-8')
-  assert.deepEqual(JSON.parse(res.body), {})
-})
-
-test('Codex：按额度事件时间选择，而不是文件修改时间', async () => {
-  const home = mkdtempSync(join(tmpdir(), 'dsh-quota-codex-'))
-  const codex = extract(
-    sliceSource('function toPercent', 'function pickWindow') +
-      sliceSource('async function mtimeOf', '// ---- Gemini AI Pro'),
-    ['fetchCodexLimits', 'eventTimeOf'],
-    { HOME: home, join, readdir, stat, readFile },
-  )
-  const sessions = join(home, '.codex', 'sessions', '2026', '11', '30')
-  mkdirSync(sessions, { recursive: true })
-  const rateLine = (ts, used) => JSON.stringify({
-    timestamp: ts,
-    type: 'event_msg',
-    payload: {
-      type: 'token_count',
-      rate_limits: {
-        limit_id: 'codex',
-        primary: { used_percent: used, window_minutes: 300, resets_at: 1796000000 },
-        secondary: { used_percent: 5, window_minutes: 10080, resets_at: 1797000000 },
-        plan_type: 'plus',
-      },
-    },
-  })
-  // 旧文件的额度事件更旧，但文件因后续闲聊而拥有更新的 mtime
-  writeFileSync(
-    join(sessions, 'rollout-old.jsonl'),
-    rateLine('2026-11-30T00:00:00Z', 10) + '\n' +
-      JSON.stringify({ timestamp: '2026-11-30T05:00:00Z', type: 'message', payload: { text: 'chatter' } }) + '\n',
-  )
-  const newer = join(sessions, 'rollout-new.jsonl')
-  writeFileSync(newer, rateLine('2026-11-30T01:00:00Z', 90) + '\n')
-  const old = new Date('2026-11-29T00:00:00Z')
-  utimesSync(newer, old, old)
-
-  const got = await codex.fetchCodexLimits()
-  assert.equal(got.primary.usedPct, 90, '应选中事件时间更新的那份')
-  assert.equal(got.sampledAt, '2026-11-30T01:00:00.000Z', 'sampledAt 用事件时间')
-  assert.equal(got.planType, 'plus')
-  assert.equal(codex.eventTimeOf({ payload: {} }), null)
-})
-
-test('Codex：记录没有时间戳时退回文件 mtime', async () => {
-  const home = mkdtempSync(join(tmpdir(), 'dsh-quota-codex-'))
-  const codex = extract(
-    sliceSource('function toPercent', 'function pickWindow') +
-      sliceSource('async function mtimeOf', '// ---- Gemini AI Pro'),
-    ['fetchCodexLimits'],
-    { HOME: home, join, readdir, stat, readFile },
-  )
-  const sessions = join(home, '.codex', 'sessions')
-  mkdirSync(sessions, { recursive: true })
-  const noTs = JSON.stringify({
-    payload: { rate_limits: { primary: { used_percent: 42, window_minutes: 300, resets_at: 1796000000 }, plan_type: 'plus' } },
-  })
-  const file = join(sessions, 'rollout-legacy.jsonl')
-  writeFileSync(file, noTs + '\n')
-  const future = new Date(Date.now() + 60000)
-  utimesSync(file, future, future)
-
-  const got = await codex.fetchCodexLimits()
-  assert.equal(got.primary.usedPct, 42)
-  assert.equal(got.sampledAt, future.toISOString())
-})
-
-test('Gemini 池：最低余量和它的重置时刻来自同一条记录', () => {
-  const pools = extract(sliceSource('function poolOfModel', 'async function fetchGeminiSnapshot'), ['groupPools'])
-  const grouped = pools.groupPools([
-    { name: 'Gemini 3.8 Flash High', remainPct: 4, resetsAt: '2026-11-30T04:00:00.000Z' },
-    { name: 'Gemini 4 Neon High', remainPct: 93, resetsAt: '2026-11-30T01:00:00.000Z' },
-  ])
-  assert.deepEqual(Object.keys(grouped), ['gemini'])
-  assert.equal(grouped.gemini.remainPct, 4)
-  assert.equal(grouped.gemini.resetsAt, '2026-11-30T04:00:00.000Z')
-  assert.equal(grouped.gemini.models, 2)
-})
-
-test('CLI 窗口：只接受真正的数值比例，保留 0，1970 归一为 null', () => {
-  const cli = extract(sliceSource('function cliWindowOf', 'function errorCode'), ['cliWindowOf', 'parseCliUsage'])
-  const of = cli.cliWindowOf
-  assert.equal(of({ remaining_fraction: null }), null)
-  assert.equal(of({ remaining_fraction: [] }), null)
-  assert.equal(of({ remaining_fraction: ' ' }), null)
-  assert.equal(of({ remaining_fraction: '0.5' }), null)
-  assert.equal(of({ remaining_fraction: true }), null)
-  assert.equal(of({ remaining_fraction: 1.7 }), null)
-  assert.equal(of({ remaining_fraction: Number.NaN }), null)
-  assert.equal(of({ remaining_fraction: 0.5, disabled: true }), null)
-  assert.equal(of({ remaining_fraction: 0 }).remainPct, 0)
-  const hit = of({ remaining_fraction: 0.7730078, reset_time: '2026-11-29T18:30:49Z', window: '5h' })
-  assert.equal(hit.remainPct, 77.3)
-  assert.equal(hit.resetsAt, '2026-11-29T18:30:49.000Z')
-  assert.equal(of({ remaining_fraction: 1, reset_time: '1970-01-01T00:00:00Z' }).resetsAt, null)
-})
-
-test('CLI 解析：未知分组不污染 Claude/GPT 池，已知桶优先', () => {
-  const cli = extract(sliceSource('function cliWindowOf', 'function errorCode'), ['parseCliUsage'])
-  const payload = {
+test('response privacy: CLI group names, bucket windows, status, OpenCode resetsAt, and Codex planType never leak raw text', () => {
+  const cli = host.parseCliUsage({
     command: {
       data: {
         groups: [
           {
-            name: 'Gemini Models',
+            name: 'Gemini (alice@example.com)',
             buckets: [
-              { id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.936, reset_time: '2026-12-06T07:44:40Z' },
-              { id: 'gemini-5h', window: '5h', remaining_fraction: 1, reset_time: '1970-01-01T00:00:00Z' },
-              { id: 'mystery', window: 'weekly', remaining_fraction: 0.1 },
+              {
+                id: 'gemini-5h',
+                window: 'C:\\Users\\alice\\secret',
+                remaining_fraction: 0.6,
+                reset_time: '2026-11-30T18:00:00Z',
+              },
             ],
-          },
-          {
-            name: 'Claude and GPT models',
-            buckets: [
-              { id: '3p-weekly', window: 'weekly', remaining_fraction: 1, reset_time: '1970-01-01T00:00:00Z' },
-              { id: '3p-5h', window: '5h', remaining_fraction: 0.6 },
-            ],
-          },
-          {
-            name: 'Something Else',
-            buckets: [{ id: 'unknown-bucket', window: 'weekly', remaining_fraction: 0.01 }],
           },
         ],
       },
     },
-  }
-  const parsed = cli.parseCliUsage(payload)
-  assert.equal(parsed.pools.gemini.weekly.remainPct, 93.6)
-  assert.equal(parsed.pools.gemini.fiveH.remainPct, 100)
-  assert.equal(parsed.pools.gpt.weekly.remainPct, 100)
-  assert.equal(parsed.pools.gpt.fiveH.remainPct, 60)
-  assert.equal(Object.keys(parsed.pools).sort().join(','), 'gemini,gpt', '未知分组不该新建池')
-  assert.throws(() => cli.parseCliUsage({}), /cli-no-usage-data/)
-  assert.throws(() => cli.parseCliUsage({ command: { data: { groups: [] } } }), /cli-no-quota/)
+  })
+  const cliJson = JSON.stringify(cli)
+  assert.equal(cliJson.includes('alice@example.com'), false)
+  assert.equal(cliJson.includes('secret'), false)
+  assert.equal(cli.pools.gemini.name, 'Gemini')
+  assert.equal(cli.pools.gemini.fiveH.window, null)
+
+  // OpenCode resetsAt must be valid ISO date, never raw arbitrary string
+  const badWin = host.pickWindow({ percent: 25, status: 'ok', resetsAt: 'secret-token-value' })
+  assert.equal(badWin.resetsAt, null)
+  const goodWin = host.pickWindow({ percent: 25, status: 'ok', resetsAt: '2026-11-30T18:00:00+09:00' })
+  assert.equal(goodWin.resetsAt, '2026-11-30T09:00:00.000Z')
+
+  // Codex plan_type must match allowlist
+  assert.equal(host.normalizePlanType('alice@example.com'), null)
+  assert.equal(host.normalizePlanType('PLUS'), 'plus')
+
+  // CLI status & errorCode strictly map to fixed allowlisted codes
+  assert.equal(host.mapCliStatusError('SECRET_TOKEN_LEAK'), 'cli-status-error')
+  assert.equal(host.mapCliStatusError('AUTH_REQUIRED'), 'cli-not-logged-in')
+  assert.equal(host.mapCliStatusError('DEADLINE_TIMEOUT'), 'cli-timeout')
+  assert.equal(host.errorCode(new Error('arbitrary-external-message')), 'failed')
+  assert.equal(host.errorCode(new Error('upstream-401')), 'upstream-401')
+  assert.equal(host.errorCode(new Error('upstream-999')), 'failed')
+  assert.equal(host.errorCode(new Error('cli-status-error')), 'cli-status-error')
 })
 
-test('错误码只放行固定形状的字符串', () => {
-  const { errorCode } = extract(sliceSource('function errorCode', 'function loadGeminiCli'), ['errorCode'])
-  assert.equal(errorCode(new Error('cli-not-found')), 'cli-not-found')
-  assert.equal(errorCode(new Error('ENOENT: no such file, open C:\\Users\\secret')), 'failed')
-  const killed = new Error('Command failed')
-  killed.killed = true
-  assert.equal(errorCode(killed), 'cli-timeout')
-  assert.equal(errorCode(null), 'failed')
+test('parseYamlScalar and parseApiKeyFromYaml handle empty keys, escapes, comments, and reject unclosed quotes', () => {
+  assert.equal(host.parseYamlScalar('"sk-live-123" # comment'), 'sk-live-123')
+  assert.equal(host.parseYamlScalar('"sk-a\\"b"'), 'sk-a"b')
+  assert.equal(host.parseYamlScalar("'sk-it''s'"), "sk-it's")
+  assert.equal(host.parseYamlScalar('abc#def'), 'abc#def')
+  assert.equal(host.parseYamlScalar('abc#def # trailing note'), 'abc#def')
+  assert.equal(host.parseYamlScalar('"unterminated'), '')
+  assert.equal(host.parseYamlScalar("'unterminated"), '')
+
+  // Empty OPENCODE_GO_API_KEY: must NOT swallow the next line
+  const yamlEmpty = 'OPENCODE_GO_API_KEY:\nOTHER_KEY: sk-other-secret\n'
+  assert.equal(host.parseApiKeyFromYaml(yamlEmpty, {}), null)
+
+  const yamlValid = 'OTHER: 1\nOPENCODE_GO_API_KEY: "sk-real-key" # inline\n'
+  assert.equal(host.parseApiKeyFromYaml(yamlValid, {}), 'sk-real-key')
+})
+
+test('requestJson rejects cleanly when response stream aborts or closes before end', async () => {
+  const fakeTransport = {
+    request(_url, _opts, cb) {
+      const req = new EventEmitter()
+      req.destroy = () => {}
+      req.end = () => {
+        const res = new EventEmitter()
+        res.statusCode = 200
+        res.setEncoding = () => {}
+        res.destroy = () => {}
+        cb(res)
+        queueMicrotask(() => {
+          res.emit('data', '{"partial":')
+          res.emit('aborted')
+          res.emit('close')
+        })
+      }
+      return req
+    },
+  }
+  await assert.rejects(() => host.requestJson('https://example.invalid', 'k', fakeTransport), {
+    message: 'stream-aborted',
+  })
+})
+
+test('normalizeWindow rejects non-number used_percent and preserves real 0', () => {
+  assert.equal(host.normalizeWindow({ used_percent: null, window_minutes: 300, resets_at: 1796000000 }), null)
+  assert.equal(host.normalizeWindow({ used_percent: '', window_minutes: 300, resets_at: 1796000000 }), null)
+  assert.equal(host.normalizeWindow({ used_percent: false, window_minutes: 300, resets_at: 1796000000 }), null)
+  assert.equal(host.normalizeWindow({ used_percent: [], window_minutes: 300, resets_at: 1796000000 }), null)
+
+  const zero = host.normalizeWindow({ used_percent: 0, window_minutes: 300, resets_at: 1796000000 })
+  assert.equal(zero.usedPct, 0)
+  assert.equal(zero.windowMinutes, 300)
+  assert.equal(zero.resetsAt, new Date(1796000000 * 1000).toISOString())
+})
+
+test('eventTimeOf rejects out-of-range numeric timestamps like 1e20', () => {
+  assert.equal(host.eventTimeOf({ timestamp: 1e20 }), null)
+  assert.equal(host.chooseLatestRateLimits([{ sampledAt: 1e20, primary: { usedPct: 10 }, secondary: null }]), null)
+  const valid = host.eventTimeOf({ timestamp: '2026-11-30T01:00:00Z' })
+  assert.equal(valid, Date.parse('2026-11-30T01:00:00Z'))
+})
+
+test('extractLastRateLimits skips empty trailing rate_limits instead of breaking', () => {
+  const validLine = JSON.stringify({
+    timestamp: '2026-11-30T01:00:00.000Z',
+    payload: {
+      rate_limits: {
+        plan_type: 'plus',
+        primary: { used_percent: 42, window_minutes: 300, resets_at: 1796010000 },
+        secondary: { used_percent: 15, window_minutes: 10080, resets_at: 1796500000 },
+      },
+    },
+  })
+  const emptyTrailing = JSON.stringify({
+    timestamp: '2026-11-30T01:05:00.000Z',
+    payload: {
+      rate_limits: { primary: null, secondary: { used_percent: null } },
+    },
+  })
+  const found = host.extractLastRateLimits(validLine + '\n' + emptyTrailing, 1234)
+  assert.ok(found)
+  assert.equal(found.primary.usedPct, 42)
+  assert.equal(found.secondary.usedPct, 15)
+  assert.equal(found.sampledAt, Date.parse('2026-11-30T01:00:00.000Z'))
+})
+
+test('readLastRateLimitsFromFile scans backward across chunk boundaries with UTF-8 safely', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-mq-tail-'))
+  try {
+    const file = join(dir, 'rollout.jsonl')
+    const target = JSON.stringify({
+      timestamp: '2026-11-30T05:00:00.000Z',
+      payload: {
+        rate_limits: {
+          plan_type: 'plus',
+          primary: { used_percent: 61, window_minutes: 300, resets_at: 1796020000 },
+        },
+      },
+    })
+    // Trailing UTF-8 multi-byte chatter spanning multiple small chunks
+    const padLine = JSON.stringify({ msg: '中文填充'.repeat(400) })
+    const content = [target, padLine, padLine, padLine].join('\n') + '\n'
+    writeFileSync(file, content, 'utf8')
+
+    const found = await host.readLastRateLimitsFromFile(file, 1000, { chunkSize: 1024, maxScanBytes: 64 * 1024 })
+    assert.equal(found.ok, true)
+    assert.equal(found.exhausted, false)
+    assert.ok(found.record)
+    assert.equal(found.record.primary.usedPct, 61)
+
+    // Respects maxScanBytes budget and reports exhausted: true
+    const capped = await host.readLastRateLimitsFromFile(file, 1000, { chunkSize: 512, maxScanBytes: 1024 })
+    assert.equal(capped.ok, true)
+    assert.equal(capped.exhausted, true)
+    assert.equal(capped.record, null)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('fetchCodexLimitsFromDir preserves earlier valid record when append-only chatter exceeds tail scan budget', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-mq-budget-'))
+  try {
+    const file = join(dir, 'session.jsonl')
+    const initialLine =
+      JSON.stringify({
+        timestamp: '2026-11-30T09:00:00.000Z',
+        payload: { rate_limits: { primary: { used_percent: 44, window_minutes: 300, resets_at: 1796050000 } } },
+      }) + '\n'
+    writeFileSync(file, initialLine, 'utf8')
+
+    const cache = new Map()
+    const reader = (p, fallbackAt, opts) =>
+      host.readLastRateLimitsFromFile(p, fallbackAt, Object.assign({}, opts, { chunkSize: 512, maxScanBytes: 1024 }))
+
+    const first = await host.fetchCodexLimitsFromDir(dir, cache, reader)
+    assert.equal(first.primary.usedPct, 44)
+    assert.equal(first.sampledAt, '2026-11-30T09:00:00.000Z')
+
+    // Append > 1024 bytes of non-quota chatter to the same file
+    const chatter = (JSON.stringify({ msg: 'x'.repeat(300) }) + '\n').repeat(10)
+    writeFileSync(file, initialLine + chatter, 'utf8')
+
+    // Tail scan hits budget (exhausted: true), must keep the earlier valid record & original sampledAt
+    const second = await host.fetchCodexLimitsFromDir(dir, cache, reader)
+    assert.equal(second.primary.usedPct, 44)
+    assert.equal(second.sampledAt, '2026-11-30T09:00:00.000Z')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('fetchCodexLimitsFromDir resumes pending appended range and finds new quota buried behind >budget chatter', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-mq-resume-'))
+  try {
+    const file = join(dir, 'session.jsonl')
+    const line10 =
+      JSON.stringify({
+        timestamp: '2026-11-30T09:00:00.000Z',
+        payload: { rate_limits: { primary: { used_percent: 10, window_minutes: 300, resets_at: 1796050000 } } },
+      }) + '\n'
+    writeFileSync(file, line10, 'utf8')
+
+    const cache = new Map()
+    let readCalls = 0
+    const reader = (p, fallbackAt, opts) => {
+      readCalls += 1
+      return host.readLastRateLimitsFromFile(p, fallbackAt, Object.assign({}, opts, { chunkSize: 512, maxScanBytes: 1024 }))
+    }
+
+    const r1 = await host.fetchCodexLimitsFromDir(dir, cache, reader)
+    assert.equal(r1.primary.usedPct, 10)
+
+    // Between polls: append a new 80% quota event FOLLOWED by > 2.5 KiB of chatter (exceeding 1 KiB budget)
+    const line80 =
+      JSON.stringify({
+        timestamp: '2026-11-30T09:30:00.000Z',
+        payload: { rate_limits: { primary: { used_percent: 80, window_minutes: 300, resets_at: 1796060000 } } },
+      }) + '\n'
+    const chatter = (JSON.stringify({ msg: 'y'.repeat(300) }) + '\n').repeat(9)
+    writeFileSync(file, line10 + line80 + chatter, 'utf8')
+
+    // Subsequent polls resume through the pending appended range until the 80% event is discovered
+    let latest = null
+    for (let i = 0; i < 6; i += 1) {
+      latest = await host.fetchCodexLimitsFromDir(dir, cache, reader)
+      if (latest.primary.usedPct === 80) break
+    }
+    assert.equal(latest.primary.usedPct, 80)
+    assert.equal(latest.sampledAt, '2026-11-30T09:30:00.000Z')
+
+    // Once caught up and pending gap cleared, further polls hit cache with zero disk reads
+    const callsAfterCaughtUp = readCalls
+    const rStable = await host.fetchCodexLimitsFromDir(dir, cache, reader)
+    assert.equal(rStable.primary.usedPct, 80)
+    assert.equal(readCalls, callsAfterCaughtUp)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('fetchCodexLimitsFromDir advances pending range even while new log lines keep appending each poll', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-mq-growing-'))
+  try {
+    const file = join(dir, 'session.jsonl')
+    const line10 =
+      JSON.stringify({
+        timestamp: '2026-11-30T09:00:00.000Z',
+        payload: { rate_limits: { primary: { used_percent: 10, window_minutes: 300, resets_at: 1796050000 } } },
+      }) + '\n'
+    let content = line10
+    writeFileSync(file, content, 'utf8')
+
+    const cache = new Map()
+    const reader = (p, fallbackAt, opts) =>
+      host.readLastRateLimitsFromFile(p, fallbackAt, Object.assign({}, opts, { chunkSize: 512, maxScanBytes: 1024 }))
+
+    const r1 = await host.fetchCodexLimitsFromDir(dir, cache, reader)
+    assert.equal(r1.primary.usedPct, 10)
+
+    // Bury 80% behind > 2.5 KiB of chatter
+    const line80 =
+      JSON.stringify({
+        timestamp: '2026-11-30T09:30:00.000Z',
+        payload: { rate_limits: { primary: { used_percent: 80, window_minutes: 300, resets_at: 1796060000 } } },
+      }) + '\n'
+    content += line80 + (JSON.stringify({ msg: 'z'.repeat(300) }) + '\n').repeat(9)
+    writeFileSync(file, content, 'utf8')
+
+    // Every single poll appends one more normal log line while polling
+    let latest = null
+    for (let i = 0; i < 8; i += 1) {
+      content += JSON.stringify({ tick: i, msg: 'ongoing chatter' }) + '\n'
+      writeFileSync(file, content, 'utf8')
+      latest = await host.fetchCodexLimitsFromDir(dir, cache, reader)
+      if (latest.primary.usedPct === 80) break
+    }
+    assert.equal(latest.primary.usedPct, 80)
+    assert.equal(latest.sampledAt, '2026-11-30T09:30:00.000Z')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('fetchCodexLimitsFromDir resumes from last complete newline so a split JSONL write is not missed', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-mq-partial-'))
+  try {
+    const file = join(dir, 'session.jsonl')
+    const line10 =
+      JSON.stringify({
+        timestamp: '2026-11-30T09:00:00.000Z',
+        payload: { rate_limits: { primary: { used_percent: 10, window_minutes: 300, resets_at: 1796050000 } } },
+      }) + '\n'
+    const line80 =
+      JSON.stringify({
+        timestamp: '2026-11-30T09:30:00.000Z',
+        payload: { rate_limits: { primary: { used_percent: 80, window_minutes: 300, resets_at: 1796060000 } } },
+      }) + '\n'
+    const mid = Math.floor(line80.length / 2)
+
+    const cache = new Map()
+    // Poll 1: file ends with half-written line80 (no trailing newline)
+    writeFileSync(file, line10 + line80.slice(0, mid), 'utf8')
+    const r1 = await host.fetchCodexLimitsFromDir(dir, cache)
+    assert.equal(r1.primary.usedPct, 10)
+
+    // Poll 2: remaining half of line80 completes with trailing newline
+    writeFileSync(file, line10 + line80, 'utf8')
+    const r2 = await host.fetchCodexLimitsFromDir(dir, cache)
+    assert.equal(r2.primary.usedPct, 80)
+    assert.equal(r2.sampledAt, '2026-11-30T09:30:00.000Z')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('fetchCodexLimitsFromDir does not cache transient read errors as permanent null', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-mq-retry-'))
+  try {
+    const file = join(dir, 'session.jsonl')
+    writeFileSync(
+      file,
+      JSON.stringify({
+        timestamp: '2026-11-30T09:00:00.000Z',
+        payload: { rate_limits: { primary: { used_percent: 33, window_minutes: 300, resets_at: 1796050000 } } },
+      }) + '\n',
+    )
+    const cache = new Map()
+    let attempts = 0
+    const flakyReader = async (p, fallbackAt) => {
+      attempts += 1
+      if (attempts === 1) return { ok: false, record: null }
+      return host.readLastRateLimitsFromFile(p, fallbackAt)
+    }
+
+    // First call hits transient read failure -> throws no-rate-limits, must NOT poison cache
+    await assert.rejects(() => host.fetchCodexLimitsFromDir(dir, cache, flakyReader), { message: 'no-rate-limits' })
+    assert.equal(attempts, 1)
+    assert.equal(cache.size, 0)
+
+    // Second call with identical file mtime & size retries and succeeds
+    const res = await host.fetchCodexLimitsFromDir(dir, cache, flakyReader)
+    assert.equal(attempts, 2)
+    assert.equal(res.primary.usedPct, 33)
+    assert.equal(cache.size, 1)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('fetchCodexLimitsFromDir finds newest rate_limits even beyond the 6th file by mtime', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-mq-codex-'))
+  try {
+    const baseMs = Date.parse('2026-11-30T08:00:00Z')
+    // 6 newer-mtime files containing older rate_limits (08:00)
+    for (let i = 0; i < 6; i += 1) {
+      const f = join(dir, `newer-${i}.jsonl`)
+      writeFileSync(
+        f,
+        JSON.stringify({
+          timestamp: '2026-11-30T08:00:00.000Z',
+          payload: { rate_limits: { primary: { used_percent: 10 + i, window_minutes: 300, resets_at: 1796040000 } } },
+        }) + '\n',
+      )
+      const t = new Date(baseMs + (10 + i) * 60_000)
+      utimesSync(f, t, t)
+    }
+    // 7th file has older mtime (08:05) but a NEWER rate_limits event (09:30)
+    const seventh = join(dir, 'seventh.jsonl')
+    writeFileSync(
+      seventh,
+      JSON.stringify({
+        timestamp: '2026-11-30T09:30:00.000Z',
+        payload: { rate_limits: { primary: { used_percent: 77, window_minutes: 300, resets_at: 1796050000 } } },
+      }) + '\n',
+    )
+    const olderT = new Date(baseMs + 5 * 60_000)
+    utimesSync(seventh, olderT, olderT)
+
+    const cache = new Map()
+    const best = await host.fetchCodexLimitsFromDir(dir, cache)
+    assert.equal(best.primary.usedPct, 77)
+    assert.equal(best.sampledAt, '2026-11-30T09:30:00.000Z')
+    assert.equal(cache.size, 7)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('protobuf decoder handles 10-byte negative varint and rejects 64-bit overflow (10th byte > 0x01)', () => {
+  const msg = Buffer.concat([encodeFieldVarint(1, -1), encodeFieldBytes(2, Buffer.from('ok'))])
+  const decoded = host.decodeMessage(msg)
+  assert.ok(decoded)
+  assert.equal(decoded.length, 2)
+  assert.equal(decoded[1].value.toString('utf8'), 'ok')
+
+  // 10th byte = 0x02 overflows 64 bits
+  const overflow = Buffer.from([0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02])
+  assert.equal(host.readVarint(overflow, 0), null)
+})
+
+test('extractModelQuotas keeps explicit 0.0 float, ignores omitted field 1, and rejects out-of-range floats', () => {
+  const resetTs = encodeFieldVarint(1, 1796020000)
+  // Omitted field 1 with reset_time only -> treated as unknown (NOT 0%)
+  const quotaOmitted = encodeFieldBytes(2, resetTs)
+  const cfgOmitted = Buffer.concat([
+    encodeFieldBytes(1, Buffer.from('gemini-omitted')),
+    encodeFieldBytes(15, quotaOmitted),
+  ])
+  // Explicit 0.0 float -> preserved as 0%
+  const quotaZero = Buffer.concat([encodeFieldFloat(1, 0.0), encodeFieldBytes(2, resetTs)])
+  const cfgZero = Buffer.concat([
+    encodeFieldBytes(1, Buffer.from('gemini-2.5-pro')),
+    encodeFieldBytes(15, quotaZero),
+  ])
+  // Out-of-range float > 1 -> rejected
+  const quotaBad = Buffer.concat([encodeFieldFloat(1, 1.5), encodeFieldBytes(2, resetTs)])
+  const cfgBad = Buffer.concat([
+    encodeFieldBytes(1, Buffer.from('gemini-bad')),
+    encodeFieldBytes(15, quotaBad),
+  ])
+  // Normal model with negative varint sibling field
+  const quotaOk = Buffer.concat([encodeFieldFloat(1, 0.75), encodeFieldBytes(2, resetTs)])
+  const cfgOk = Buffer.concat([
+    encodeFieldBytes(1, Buffer.from('claude-sonnet')),
+    encodeFieldVarint(9, -42),
+    encodeFieldBytes(15, quotaOk),
+  ])
+  const cascade = Buffer.concat([
+    encodeFieldBytes(1, cfgOmitted),
+    encodeFieldBytes(1, cfgZero),
+    encodeFieldBytes(1, cfgBad),
+    encodeFieldBytes(1, cfgOk),
+  ])
+  const statusBuf = encodeFieldBytes(33, cascade)
+  const models = host.extractModelQuotas(host.decodeMessage(statusBuf))
+  assert.equal(models.length, 2)
+  assert.equal(models[0].name, 'gemini-2.5-pro')
+  assert.equal(models[0].remainPct, 0)
+  assert.equal(models[1].name, 'claude-sonnet')
+  assert.equal(models[1].remainPct, 75)
+})
+
+test('groupPools prefers fresh models over expired low-remaining models and pairs reset time', () => {
+  const now = Date.parse('2026-11-30T12:00:00Z')
+  const pools = host.groupPools(
+    [
+      { name: 'gemini-old', remainPct: 5, resetsAt: '2026-11-30T10:00:00Z' },
+      { name: 'gemini-a', remainPct: 60, resetsAt: '2026-11-30T15:00:00Z' },
+      { name: 'gemini-b', remainPct: 40, resetsAt: '2026-11-30T16:00:00Z' },
+    ],
+    now,
+  )
+  assert.equal(pools.gemini.remainPct, 40)
+  assert.equal(pools.gemini.resetsAt, '2026-11-30T16:00:00Z')
+})
+
+test('observeGeminiPools uses pre-filter model quotas so expiry switching alone does not advance observedAt', () => {
+  const t10 = Date.parse('2026-11-30T10:00:00Z')
+  const t1110 = Date.parse('2026-11-30T11:10:00Z')
+  const t1120 = Date.parse('2026-11-30T11:20:00Z')
+  const state = {}
+
+  const rawModels = [
+    { name: 'gemini-a', remainPct: 4, resetsAt: '2026-11-30T11:00:00Z' },
+    { name: 'gemini-b', remainPct: 93, resetsAt: '2026-11-30T15:00:00Z' },
+    { name: 'claude-sonnet', remainPct: 80, resetsAt: '2026-11-30T17:00:00Z' },
+  ]
+
+  // At 10:00: gemini aggregates to 4%, observedAt = dbMtime (10:00)
+  const poolsAt10 = host.groupPools(rawModels, t10)
+  assert.equal(poolsAt10.gemini.remainPct, 4)
+  const obs1 = host.observeGeminiPools(poolsAt10, rawModels, t10, state, () => t10)
+  assert.equal(obs1.pools.gemini.observedAt, new Date(t10).toISOString())
+
+  // At 11:10: IDE data did NOT change, but gemini-a passed 11:00 so groupPools switches to 93%.
+  // Because pre-filter rawModels for gemini pool is unchanged, observedAt MUST stay 10:00!
+  const poolsAt1110 = host.groupPools(rawModels, t1110)
+  assert.equal(poolsAt1110.gemini.remainPct, 93)
+  const obs2 = host.observeGeminiPools(poolsAt1110, rawModels, t1110, state, () => t1110)
+  assert.equal(obs2.pools.gemini.observedAt, new Date(t10).toISOString())
+
+  // Only when gpt pool updates does gpt observedAt move; gemini STILL stays at 10:00
+  const rawModelsGptChanged = [
+    rawModels[0],
+    rawModels[1],
+    { name: 'claude-sonnet', remainPct: 60, resetsAt: '2026-11-30T17:00:00Z' },
+  ]
+  const obs3 = host.observeGeminiPools(host.groupPools(rawModelsGptChanged, t1120), rawModelsGptChanged, t1120, state, () => t1120)
+  assert.equal(obs3.pools.gemini.observedAt, new Date(t10).toISOString())
+  assert.equal(obs3.pools.gpt.observedAt, new Date(t1120).toISOString())
+})
+
+test('findAgyInPath ignores CWD/relative entries and buildCliEnv scrubs unrelated secrets', () => {
+  const existing = new Set(['C:\\Tools\\agy.exe'])
+  const picked = host.findAgyInPath('.;relative\\dir;;C:\\Tools', 'win32', (p) => existing.has(p))
+  assert.equal(picked, 'C:\\Tools\\agy.exe')
+
+  const relativeOnly = host.findAgyInPath('.;.\\bin', 'win32', () => true)
+  assert.equal(relativeOnly, null)
+
+  const env = host.buildCliEnv(
+    {
+      PATH: 'C:\\Windows\\System32',
+      OPENCODE_GO_API_KEY: 'sk-secret-opencode',
+      OPENAI_API_KEY: 'sk-secret-openai',
+      HTTPS_PROXY: 'http://127.0.0.1:7890',
+      AGY_PROFILE: 'default',
+    },
+    'C:\\Temp\\work',
+  )
+  assert.equal(env.OPENCODE_GO_API_KEY, undefined)
+  assert.equal(env.OPENAI_API_KEY, undefined)
+  assert.equal(env.HTTPS_PROXY, 'http://127.0.0.1:7890')
+  assert.equal(env.AGY_PROFILE, 'default')
+  assert.equal(env.AGY_LOG_DIR, 'C:\\Temp\\work')
+})
+
+test('createCachedLoader deduplicates inflight, honors failure cooldown, and preserves last success timestamp', async () => {
+  let now = 1_000_000
+  let calls = 0
+  let shouldFail = false
+  const load = host.createCachedLoader({
+    ttlMs: 60_000,
+    minRefreshMs: 5_000,
+    staleRetryMs: 15_000,
+    failCooldownMs: 5_000,
+    nowFn: () => now,
+    isExpired: host.hasExpiredUsage,
+    loader: async () => {
+      calls += 1
+      if (shouldFail) throw new Error('upstream-502')
+      return { rolling: { used: 10 * calls, status: 'ok', resetsAt: new Date(1_020_000).toISOString() } }
+    },
+  })
+
+  // Concurrent calls coalesce into 1 fetch
+  const [a, b] = await Promise.all([load(false), load(false)])
+  assert.equal(calls, 1)
+  assert.equal(a.at, 1_000_000)
+  assert.equal(b.payload.rolling.used, 10)
+
+  // Force after minRefreshMs fails -> enters failure cooldown
+  now = 1_006_000
+  shouldFail = true
+  await assert.rejects(() => load(true), { message: 'upstream-502' })
+  assert.equal(calls, 2)
+
+  // Repeated forced calls within failCooldownMs (same ms) reuse failure without calling loader
+  await assert.rejects(() => load(true), { message: 'upstream-502' })
+  await assert.rejects(() => load(true), { message: 'upstream-502' })
+  assert.equal(calls, 2)
+
+  // Non-force call within TTL still serves cached success with original success timestamp
+  const cached = await load(false)
+  assert.equal(cached.at, 1_000_000)
+  assert.equal(cached.payload.rolling.used, 10)
+
+  // After failCooldownMs and staleRetryMs + window expiry, recovers cleanly
+  now = 1_022_000
+  shouldFail = false
+  const recovered = await load(false)
+  assert.equal(calls, 3)
+  assert.equal(recovered.at, 1_022_000)
+  assert.equal(recovered.payload.rolling.used, 30)
+})
+
+test('route handler probes HEAD without invoking cold loader, denies force on HEAD, and returns 405 on POST', async () => {
+  let loaderCalls = 0
+  const cachedLoad = host.createCachedLoader({
+    ttlMs: 60_000,
+    minRefreshMs: 5_000,
+    loader: async () => {
+      loaderCalls += 1
+      return { ok: loaderCalls }
+    },
+  })
+  const handler = host.createRouteHandler(cachedLoad)
+
+  async function invoke(req) {
+    const headers = {}
+    let body = undefined
+    const res = {
+      statusCode: 200,
+      setHeader(k, v) {
+        headers[k.toLowerCase()] = v
+      },
+      end(v) {
+        body = v
+      },
+    }
+    await handler(req, res)
+    return { statusCode: res.statusCode, headers, body }
+  }
+
+  // Cold cache HEAD must NOT trigger loader or spawn CLI
+  const headRes = await invoke({ method: 'HEAD', url: '/quota-monitor/gemini-cli?force=1', headers: { 'x-quota-force': '1' } })
+  assert.equal(headRes.statusCode, 204)
+  assert.equal(headRes.body, undefined)
+  assert.equal(loaderCalls, 0)
+
+  const getRes = await invoke({ method: 'GET', url: '/quota-monitor/gemini-cli', headers: { 'x-quota-force': '1' } })
+  assert.equal(getRes.statusCode, 200)
+  assert.equal(JSON.parse(getRes.body).data.ok, 1)
+  assert.equal(loaderCalls, 1)
+
+  const postRes = await invoke({ method: 'POST', url: '/quota-monitor/gemini-cli', headers: {} })
+  assert.equal(postRes.statusCode, 405)
+  assert.equal(postRes.headers.allow, 'GET, HEAD')
 })

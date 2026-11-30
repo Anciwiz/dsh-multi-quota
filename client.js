@@ -116,6 +116,11 @@ window.__ModuleLoader__.load({
       const d = new Date(ts);
       return pad2(d.getHours()) + ':' + pad2(d.getMinutes());
     }
+    function parseIso(raw) {
+      if (typeof raw !== 'string' || !raw) return null;
+      const at = Date.parse(raw);
+      return Number.isFinite(at) ? at : null;
+    }
     function fmtRemain(ms) {
       if (ms === null || ms === undefined) return null;
       if (ms <= 0) return '已到 5 小时';
@@ -123,6 +128,11 @@ window.__ModuleLoader__.load({
       const hr = Math.floor(totalSec / 3600);
       const min = Math.floor((totalSec % 3600) / 60);
       if (totalSec < 60) return totalSec + ' 秒';
+      if (hr >= 24) {
+        const days = Math.floor(hr / 24);
+        const remHr = hr % 24;
+        return remHr > 0 ? days + ' 天 ' + remHr + ' 小时' : days + ' 天';
+      }
       if (hr > 0) return hr + ' 小时 ' + min + ' 分';
       return min + ' 分';
     }
@@ -147,7 +157,7 @@ window.__ModuleLoader__.load({
         const key = LIVE_LABELS[i][0];
         const win = live.data[key];
         if (!win) continue;
-        const resetAt = win.resetsAt ? Date.parse(win.resetsAt) : null;
+        const resetAt = parseIso(win.resetsAt);
         rows.push({
           key: key,
           label: LIVE_LABELS[i][1],
@@ -169,7 +179,7 @@ window.__ModuleLoader__.load({
       for (let i = 0; i < CODEX_LABELS.length; i += 1) {
         const win = codex.data[CODEX_LABELS[i][0]];
         if (!win || typeof win.usedPct !== 'number') continue;
-        const resetAt = win.resetsAt ? Date.parse(win.resetsAt) : null;
+        const resetAt = parseIso(win.resetsAt);
         rows.push({
           key: CODEX_LABELS[i][0],
           label: CODEX_LABELS[i][1],
@@ -343,10 +353,10 @@ window.__ModuleLoader__.load({
     //   { remainPct, resetsAt, at, source: 'cli' | 'ide' }
     // 官方 CLI 优先于 IDE 快照；两者都没有时退回手动校准值。
     // 若用户手动校准的时间晚于实时值的采样时间，以手动值为准（数据可能滞后，得让人能纠正）。
-    function evaluateSub(st, now, livePools, livePoolsAt) {
+    function evaluateSub(st, now, livePools, livePoolsAt, isPoolSub) {
       let windowRemainingMs = null;
       let windowEnded = false;
-      if (st.windowStartedAt !== null) {
+      if (!isPoolSub && st.windowStartedAt !== null) {
         const elapsed = now - st.windowStartedAt;
         if (elapsed >= WINDOW_MS) {
           windowEnded = true;
@@ -356,7 +366,7 @@ window.__ModuleLoader__.load({
         }
       }
       let coolRemainingMs = null;
-      if (st.limitedAt !== null) {
+      if (!isPoolSub && st.limitedAt !== null) {
         coolRemainingMs = Math.max(0, st.limitedAt + WINDOW_MS - now);
       }
 
@@ -377,10 +387,7 @@ window.__ModuleLoader__.load({
           const calibratedAt = src[wk + 'CalibratedAt'];
           let remain = src[wk];
           let at = src[wk + 'At'];
-          if (typeof at === 'string') {
-            const parsedAt = Date.parse(at);
-            at = Number.isFinite(parsedAt) ? parsedAt : null;
-          }
+          if (typeof at === 'string') at = parseIso(at);
           let source = remain === null ? null : 'manual';
           let stale = false;
           // 手动值也带重置时刻：已知且已过，就是过期，不能继续显示成有效额度
@@ -394,13 +401,21 @@ window.__ModuleLoader__.load({
             }
           }
           if (cand) {
+            const liveAt = parseIso(cand.resetsAt);
+            const candAt = cand.at || livePoolsAt || 0;
             if (cand.stale === true) {
-              // 来源已过期（重置时刻已过），不覆盖有效手动值，只记一笔「待确认」
-              if (remain === null) stale = true;
+              // 来源已过期：只有用户在这条过期观测之后重新校准过且未过期，才保留手动值；
+              // 否则不能「复活」更早之前的旧手动值，应标记为待确认。
+              const candRefAt = Math.max(candAt, liveAt || 0);
+              const manualNewer = !stale && remain !== null && (candRefAt === 0 || !!(calibratedAt && calibratedAt > candRefAt));
+              if (!manualNewer) {
+                stale = true;
+                source = cand.source || source;
+                at = liveAt || at;
+              }
             } else {
-              const liveAt = cand.resetsAt ? Date.parse(cand.resetsAt) : null;
               // 只在「用户校准时刻晚于这次采样时刻」且手动值本身没过期时让手动值赢
-              const manualWins = !stale && !!(calibratedAt && cand.at && calibratedAt > cand.at);
+              const manualWins = !stale && remain !== null && !!(calibratedAt && calibratedAt > candAt);
               if (!manualWins) {
                 remain = Math.round(cand.remainPct * 10) / 10;
                 at = liveAt;
@@ -422,15 +437,15 @@ window.__ModuleLoader__.load({
         pools.push({ key: key, label: GEMINI_POOLS[i][1], rows: rows });
       }
 
-      const quotaPct = poolQuota !== null ? poolQuota : st.quotaPct;
-      if (poolQuota !== null) {
+      const quotaPct = isPoolSub ? poolQuota : (poolQuota !== null ? poolQuota : st.quotaPct);
+      if (isPoolSub || poolQuota !== null) {
         windowEnded = false;
         windowRemainingMs = poolNextAt !== null ? poolNextAt - now : null;
       }
 
       let status;
-      if (st.limitedAt !== null && coolRemainingMs > 0) status = 'limited';
-      else if (st.limitedAt !== null || windowEnded) status = 'pending';
+      if (!isPoolSub && st.limitedAt !== null && coolRemainingMs > 0) status = 'limited';
+      else if ((!isPoolSub && st.limitedAt !== null) || windowEnded) status = 'pending';
       else if (quotaPct === null) status = staleWindows > 0 ? 'pending' : 'unknown';
       else if (quotaPct > GREEN) status = 'ok';
       else if (quotaPct >= AMBER) status = 'caution';
@@ -493,7 +508,7 @@ window.__ModuleLoader__.load({
 
     // 数据来源徽章：官方 CLI（最准）> IDE 缓存（可能滞后）> 无徽章（手动校准）
     function SourceBadge(props) {
-      if (!props.source) return null;
+      if (props.source !== 'cli' && props.source !== 'ide') return null;
       const isCli = props.source === 'cli';
       return h('span', {
         style: {
@@ -661,7 +676,7 @@ window.__ModuleLoader__.load({
         props.isRecommended ? badge('可分流', 'var(--dsw-alias-state-success-primary)', '依据当前可用的额度判断') : null,
       );
 
-      // 官方数据：直接展示三个窗口的真实剩余与重置时刻
+      // 官方数据：直接展示各窗口的真实剩余与重置时刻
       const liveBody = result.live ? h('div', { style: { marginTop: 9 } },
         result.liveRows.map(function (row) {
           const stale = row.stale === true;
@@ -688,24 +703,28 @@ window.__ModuleLoader__.load({
             h(QuotaBar, { pct: stale ? null : row.remain, token: tone }),
             h('div', { style: { fontSize: 10, color: stale ? 'var(--dsw-alias-state-warn-primary)' : 'var(--dsw-alias-label-secondary)', marginTop: 3 } },
               stale
-                ? '这条读数已过期（' + fmtClock(row.resetAt) + ' 就重置了），等新快照或手动校准'
+                ? '这条读数已过期（' + fmtDayClock(row.resetAt) + ' 已重置），等新快照更新'
+                  + (result.allStale ? '，也可点右下角「手动校准」' : '')
                 : row.resetAt ? fmtDayClock(row.resetAt) + ' 重置' : '重置时间未知'),
           );
         }),
         h('div', { style: { fontSize: 10, color: 'var(--dsw-alias-label-secondary)', marginTop: 8 } },
           (result.liveSource || '官方接口') + ' · ' +
-          (result.liveFetchedAt ? fmtClock(result.liveFetchedAt) : '—') +
+          (result.liveFetchedAt ? fmtDayClock(result.liveFetchedAt) : '—') +
           (result.liveSampled ? ' 采样（不是实时，隔一阵才有新值）' : ' 更新 · 每 60 秒自动拉取')),
       ) : null;
 
       // 分池额度：优先官方 CLI（周额度也能读），其次 IDE 缓存快照，最后手动校准
       const poolBody = usesPools ? h('div', null,
         result.pools.map(function (pool) {
-          let poolNote = '手动校准';
+          let poolNote = '未校准';
+          let hasManual = false;
           for (let i = 0; i < pool.rows.length; i += 1) {
             if (pool.rows[i].source === 'cli') { poolNote = '官方 CLI 读取'; break; }
             if (pool.rows[i].source === 'ide') poolNote = '5 小时读 IDE 缓存';
+            else if (pool.rows[i].source === 'manual') hasManual = true;
           }
+          if (poolNote === '未校准' && hasManual) poolNote = '手动校准';
           return h('div', { key: pool.key, style: { marginTop: 9 } },
             h('div', {
               style: {
@@ -738,13 +757,16 @@ window.__ModuleLoader__.load({
             : '两个窗口都优先读 Antigravity 官方 CLI；CLI 不可用时退回 IDE 本地快照（可能滞后）；都对不上就点「校准」手动填一次覆盖。'),
         props.geminiCliAt ? h('div', {
           style: { marginTop: 4, fontSize: 10, color: 'var(--dsw-alias-label-secondary)' },
-        }, 'CLI 抓取于 ' + fmtClock(props.geminiCliAt) + '（10 分钟缓存）') : null,
+        }, 'CLI 抓取于 ' + fmtDayClock(props.geminiCliAt) + '（10 分钟缓存）') : null,
         !props.geminiCliAt && props.geminiLive && props.geminiSnapshotAt ? h('div', {
           style: { marginTop: 4, fontSize: 10, color: 'var(--dsw-alias-label-secondary)' },
         }, '快照时间 ' + fmtDayClock(props.geminiSnapshotAt) + '（IDE 上次取到状态的时刻，不是实时）') : null,
-        !props.geminiCliAt && props.liveError ? h('div', {
+        !props.geminiCliAt && props.geminiCliError ? h('div', {
           style: { marginTop: 6, fontSize: 10, color: 'var(--dsw-alias-state-warn-primary)' },
-        }, '官方 CLI 暂不可用（' + props.liveError + '），先按现有值显示') : null,
+        }, '官方 CLI 暂不可用（' + props.geminiCliError + '），先按现有值显示') : null,
+        !props.geminiCliAt && !props.geminiLive && props.geminiSnapError ? h('div', {
+          style: { marginTop: 4, fontSize: 10, color: 'var(--dsw-alias-state-warn-primary)' },
+        }, 'IDE 快照暂不可用（' + props.geminiSnapError + '），可点「校准」手动录入') : null,
       ) : null;
 
       // 手动校准：没有官方数据时（ChatGPT / Gemini，或接口不可用）才显示
@@ -797,7 +819,7 @@ window.__ModuleLoader__.load({
 
         props.autoInfo ? h('div', {
           style: { marginTop: 6, fontSize: 10, color: 'var(--dsw-alias-label-secondary)' },
-        }, '最近活动 ' + fmtClock(props.autoInfo.at) + ' · ' + (props.autoInfo.source || '本机记录')
+        }, '最近活动 ' + fmtDayClock(props.autoInfo.at) + ' · ' + (props.autoInfo.source || '本机记录')
           + (props.autoTrack ? ' · 自动计时' : ' · 自动计时已关闭')) : null,
 
         h('div', { style: { display: 'flex', gap: 6, marginTop: 10, flexWrap: 'wrap' } },
@@ -852,6 +874,11 @@ window.__ModuleLoader__.load({
             style: { fontSize: 11, color: 'var(--dsw-alias-brand-primary)', textDecoration: 'none' },
           }, meta.linkLabel + ' ↗'),
           h('div', { style: { display: 'flex', gap: 6, alignItems: 'center' } },
+            !usesPools && (result.allStale || result.hasStaleLive) && props.onToggleManualFallback ? h(ActionButton, {
+              kind: result.hasStaleLive ? 'primary' : 'ghost',
+              title: result.hasStaleLive ? '切回查看过期快照' : '快照已过期，改用手动校准',
+              onClick: props.onToggleManualFallback,
+            }, result.hasStaleLive ? '返回快照' : '手动校准') : null,
             usesPools && !result.live ? h(ActionButton, {
               kind: props.editing ? 'primary' : 'ghost',
               title: props.editing ? '完成校准' : '逐项校准两个池的额度',
@@ -859,12 +886,210 @@ window.__ModuleLoader__.load({
             }, props.editing ? '完成' : '校准') : null,
             props.onRefreshLive ? h(ActionButton, {
               kind: 'ghost',
-              title: '立即向官方用量接口重新拉取',
+              title: '立即重新拉取当前订阅数据',
               onClick: props.onRefreshLive,
             }, '刷新') : null,
           ),
         ),
       );
+    }
+
+    function candidateBound(cand) {
+      if (!cand) return 0;
+      const resetAt = parseIso(cand.resetsAt) || 0;
+      const at = typeof cand.at === 'number' && isFinite(cand.at) ? cand.at : 0;
+      return Math.max(at, resetAt);
+    }
+
+    function mergeLastSeen(prevSeen, incoming) {
+      const next = {};
+      for (let i = 0; i < GEMINI_POOLS.length; i += 1) {
+        const pk = GEMINI_POOLS[i][0];
+        const prevPool = prevSeen && prevSeen[pk] ? prevSeen[pk] : null;
+        const incPool = incoming && incoming[pk] ? incoming[pk] : null;
+        if (!prevPool && !incPool) continue;
+        const entry = {};
+        const windows = ['fiveH', 'weekly'];
+        for (let j = 0; j < windows.length; j += 1) {
+          const wk = windows[j];
+          const p = prevPool ? prevPool[wk] : null;
+          const inc = incPool ? incPool[wk] : null;
+          if (inc && (!p || candidateBound(inc) >= candidateBound(p))) {
+            entry[wk] = inc;
+          } else if (p) {
+            entry[wk] = p;
+          }
+        }
+        if (entry.fiveH || entry.weekly) next[pk] = entry;
+      }
+      return next;
+    }
+
+    function applyGeminiCliResponse(prev, body, fallbackErr) {
+      const prevSeen = prev && prev.lastSeen ? prev.lastSeen : {};
+      if (body && body.ok) {
+        const incoming = {};
+        const pools = body.data && body.data.pools ? body.data.pools : null;
+        if (pools) {
+          for (let i = 0; i < GEMINI_POOLS.length; i += 1) {
+            const pk = GEMINI_POOLS[i][0];
+            const src = pools[pk];
+            if (!src) continue;
+            const entry = {};
+            const windows = ['fiveH', 'weekly'];
+            for (let j = 0; j < windows.length; j += 1) {
+              const wk = windows[j];
+              if (src[wk] && typeof src[wk].remainPct === 'number') {
+                entry[wk] = {
+                  remainPct: src[wk].remainPct,
+                  resetsAt: src[wk].resetsAt,
+                  at: body.fetchedAt,
+                  source: 'cli',
+                };
+              }
+            }
+            if (entry.fiveH || entry.weekly) incoming[pk] = entry;
+          }
+        }
+        return {
+          status: 'ok',
+          data: body.data,
+          fetchedAt: body.fetchedAt,
+          error: null,
+          lastSeen: mergeLastSeen(prevSeen, incoming),
+        };
+      }
+      return {
+        status: 'error',
+        data: null,
+        fetchedAt: null,
+        error: (body && body.error) || fallbackErr || 'unknown',
+        lastSeen: prevSeen,
+      };
+    }
+
+    function applyGeminiSnapResponse(prev, body, fallbackErr) {
+      const prevSeen = prev && prev.lastSeen ? prev.lastSeen : {};
+      if (body && body.ok) {
+        const incoming = {};
+        const pools = body.data && body.data.pools ? body.data.pools : null;
+        const snapAt = body.data && body.data.snapshotAt ? parseIso(body.data.snapshotAt) : null;
+        if (pools) {
+          for (let i = 0; i < GEMINI_POOLS.length; i += 1) {
+            const pk = GEMINI_POOLS[i][0];
+            const src = pools[pk];
+            if (src && typeof src.remainPct === 'number') {
+              const poolAt = parseIso(src.observedAt) || snapAt;
+              incoming[pk] = {
+                fiveH: {
+                  remainPct: src.remainPct,
+                  resetsAt: src.resetsAt,
+                  at: poolAt,
+                  source: 'ide',
+                },
+              };
+            }
+          }
+        }
+        return {
+          status: 'ok',
+          data: body.data,
+          fetchedAt: body.fetchedAt,
+          error: null,
+          lastSeen: mergeLastSeen(prevSeen, incoming),
+        };
+      }
+      return {
+        status: 'error',
+        data: null,
+        fetchedAt: null,
+        error: (body && body.error) || fallbackErr || 'unknown',
+        lastSeen: prevSeen,
+      };
+    }
+
+    // 把两个来源合并成「每池 × 每窗口」的实时值：CLI → IDE 快照 → 手动。
+    // 每个候选先判有效期（重置时刻已过就是过期），过期的一律不参与选择；
+    // 若某个窗口没有新鲜值（两来源都过期、部分响应缺该窗口或请求失败），
+    // 按池 × 窗口从 lastSeen 取边界最晚的那条作为过期线索，防止更早之前的旧手动校准值被复活。
+    function mergePoolSources(cliState, snapState, nowArg) {
+      const now = typeof nowArg === 'number' ? nowArg : Date.now();
+      const cliPools = cliState && cliState.status === 'ok' && cliState.data ? cliState.data.pools : null;
+      const snapPools = snapState && snapState.status === 'ok' && snapState.data ? snapState.data.pools : null;
+      const snapAt = snapState && snapState.status === 'ok' && snapState.data && snapState.data.snapshotAt
+        ? parseIso(snapState.data.snapshotAt)
+        : null;
+      const cliSeen = cliState && cliState.lastSeen ? cliState.lastSeen : null;
+      const snapSeen = snapState && snapState.lastSeen ? snapState.lastSeen : null;
+      function fresh(cand) {
+        if (!cand || typeof cand.remainPct !== 'number') return false;
+        const resetAt = parseIso(cand.resetsAt);
+        return !resetAt || resetAt > now;
+      }
+      function pickNewestDead(list) {
+        let best = null;
+        let bestBound = -1;
+        for (let k = 0; k < list.length; k += 1) {
+          const item = list[k];
+          if (!item) continue;
+          const b = candidateBound(item);
+          if (best === null || b > bestBound) {
+            best = item;
+            bestBound = b;
+          }
+        }
+        return best;
+      }
+      const out = {};
+      for (let i = 0; i < GEMINI_POOLS.length; i += 1) {
+        const key = GEMINI_POOLS[i][0];
+        const cli = cliPools && cliPools[key] ? cliPools[key] : null;
+        const snap = snapPools && snapPools[key] ? snapPools[key] : null;
+        const entry = {};
+        const windows = ['fiveH', 'weekly'];
+        for (let j = 0; j < windows.length; j += 1) {
+          const wk = windows[j];
+          const c = cli && cli[wk] && typeof cli[wk].remainPct === 'number'
+            ? { remainPct: cli[wk].remainPct, resetsAt: cli[wk].resetsAt, at: cliState.fetchedAt, source: 'cli' }
+            : null;
+          // IDE 快照只有 5 小时窗口一个池值，优先采用单池观测时刻 observedAt
+          const s = wk === 'fiveH' && snap && typeof snap.remainPct === 'number'
+            ? { remainPct: snap.remainPct, resetsAt: snap.resetsAt, at: parseIso(snap.observedAt) || snapAt, source: 'ide' }
+            : null;
+          const picked = fresh(c) ? c : fresh(s) ? s : null;
+          if (picked) {
+            entry[wk] = {
+              remainPct: picked.remainPct,
+              resetsAt: picked.resetsAt,
+              at: picked.at,
+              source: picked.source,
+              stale: false,
+            };
+          } else {
+            const lc = cliSeen && cliSeen[key] ? cliSeen[key][wk] : null;
+            const ls = snapSeen && snapSeen[key] ? snapSeen[key][wk] : null;
+            const dead = pickNewestDead([c, s, lc, ls]);
+            if (dead) {
+              entry[wk] = {
+                remainPct: dead.remainPct,
+                resetsAt: dead.resetsAt,
+                at: dead.at,
+                source: dead.source,
+                stale: true,
+              };
+            }
+          }
+        }
+        if (entry.fiveH || entry.weekly) out[key] = entry;
+      }
+      return out;
+    }
+
+    function fetchJson(route, force) {
+      const headers = force
+        ? { accept: 'application/json', 'x-quota-force': '1' }
+        : { accept: 'application/json' };
+      return fetch(route, { headers: headers }).then(function (res) { return res.json(); });
     }
 
     // ---- 主组件 ----
@@ -886,15 +1111,28 @@ window.__ModuleLoader__.load({
       const live = initialLive[0];
       const setLive = initialLive[1];
 
-      // 手动刷新计数：+1 时立刻重新拉取一次
-      const initialTick = useState(0);
-      const tick = initialTick[0];
-      const setTick = initialTick[1];
+      // 按订阅分组的手动刷新计数：>0 时首轮带 x-quota-force 主动跳过 Host 短缓存
+      const initialUsageTick = useState(0);
+      const usageTick = initialUsageTick[0];
+      const setUsageTick = initialUsageTick[1];
+
+      const initialCodexTick = useState(0);
+      const codexTick = initialCodexTick[0];
+      const setCodexTick = initialCodexTick[1];
+
+      const initialGeminiTick = useState(0);
+      const geminiTick = initialGeminiTick[0];
+      const setGeminiTick = initialGeminiTick[1];
 
       // 正在编辑分池额度的订阅 id
       const initialEditing = useState(null);
       const editing = initialEditing[0];
       const setEditing = initialEditing[1];
+
+      // 全窗口过期时用户主动切到手动校准模式的订阅表
+      const initialManualFallback = useState({});
+      const manualFallback = initialManualFallback[0];
+      const setManualFallback = initialManualFallback[1];
 
       // 秒级时钟
       useEffect(function () {
@@ -902,12 +1140,11 @@ window.__ModuleLoader__.load({
         return function () { window.clearInterval(timer); };
       }, []);
 
-      // 官方额度轮询：挂载即拉一次，之后每 60 秒一次
+      // 官方额度轮询：挂载即拉一次，之后每 60 秒一次；手动刷新首轮带强制标记
       useEffect(function () {
         let alive = true;
-        function pull() {
-          fetch(LIVE_ROUTE, { headers: { accept: 'application/json' } })
-            .then(function (res) { return res.json(); })
+        function pull(force) {
+          fetchJson(LIVE_ROUTE, force)
             .then(function (body) {
               if (!alive) return;
               if (body && body.ok && body.data) {
@@ -921,24 +1158,23 @@ window.__ModuleLoader__.load({
               setLive({ status: 'error', data: null, fetchedAt: null, error: String((err && err.message) || err) });
             });
         }
-        pull();
-        const timer = window.setInterval(pull, LIVE_POLL_MS);
+        pull(usageTick > 0);
+        const timer = window.setInterval(function () { pull(false); }, LIVE_POLL_MS);
         return function () {
           alive = false;
           window.clearInterval(timer);
         };
-      }, [tick]);
+      }, [usageTick]);
 
-      // 本机活动探测：ChatGPT / Gemini 最近一次真实使用时间
+      // 本机活动探测：ChatGPT 最近一次真实使用时间（用于无快照时的半自动 5h 计时）
       const initialActivity = useState(null);
       const activity = initialActivity[0];
       const setActivity = initialActivity[1];
 
       useEffect(function () {
         let alive = true;
-        function pullActivity() {
-          fetch(ACTIVITY_ROUTE, { headers: { accept: 'application/json' } })
-            .then(function (res) { return res.json(); })
+        function pullActivity(force) {
+          fetchJson(ACTIVITY_ROUTE, force)
             .then(function (body) {
               if (!alive || !body || !body.ok || !body.data) return;
               const mapped = {
@@ -952,13 +1188,13 @@ window.__ModuleLoader__.load({
               /* 活动探测失败不影响主界面 */
             });
         }
-        pullActivity();
-        const timer = window.setInterval(pullActivity, LIVE_POLL_MS);
+        pullActivity(codexTick > 0);
+        const timer = window.setInterval(function () { pullActivity(false); }, LIVE_POLL_MS);
         return function () {
           alive = false;
           window.clearInterval(timer);
         };
-      }, [tick]);
+      }, [codexTick]);
 
       // ChatGPT 侧：Codex 会话里的服务端额度快照（真实 5h / 周窗口）
       const initialCodex = useState({ status: 'loading', data: null, fetchedAt: null, error: null });
@@ -967,9 +1203,8 @@ window.__ModuleLoader__.load({
 
       useEffect(function () {
         let alive = true;
-        function pullCodex() {
-          fetch(CODEX_ROUTE, { headers: { accept: 'application/json' } })
-            .then(function (res) { return res.json(); })
+        function pullCodex(force) {
+          fetchJson(CODEX_ROUTE, force)
             .then(function (body) {
               if (!alive) return;
               if (body && body.ok) {
@@ -982,130 +1217,67 @@ window.__ModuleLoader__.load({
               if (alive) setCodex({ status: 'error', data: null, fetchedAt: null, error: 'network' });
             });
         }
-        pullCodex();
-        const timer = window.setInterval(pullCodex, LIVE_POLL_MS);
+        pullCodex(codexTick > 0);
+        const timer = window.setInterval(function () { pullCodex(false); }, LIVE_POLL_MS);
         return function () {
           alive = false;
           window.clearInterval(timer);
         };
-      }, [tick]);
+      }, [codexTick]);
 
       // Gemini 侧：Antigravity IDE 落盘的额度快照（只读，可能滞后，界面上标「缓存」）
-      const initialGemini = useState({ status: 'loading', data: null, fetchedAt: null, error: null });
+      const initialGemini = useState({
+        status: 'loading', data: null, fetchedAt: null, error: null, lastSeen: {},
+      });
       const gemini = initialGemini[0];
       const setGemini = initialGemini[1];
 
       useEffect(function () {
         let alive = true;
-        function pullGemini() {
-          fetch(GEMINI_ROUTE, { headers: { accept: 'application/json' } })
-            .then(function (res) { return res.json(); })
+        function pullGemini(force) {
+          fetchJson(GEMINI_ROUTE, force)
             .then(function (body) {
               if (!alive) return;
-              if (body && body.ok) {
-                setGemini({ status: 'ok', data: body.data, fetchedAt: body.fetchedAt, error: null });
-              } else {
-                setGemini({ status: 'error', data: null, fetchedAt: null, error: (body && body.error) || 'unknown' });
-              }
+              setGemini(function (prev) { return applyGeminiSnapResponse(prev, body, 'unknown'); });
             })
             .catch(function () {
-              if (alive) setGemini({ status: 'error', data: null, fetchedAt: null, error: 'network' });
+              if (alive) setGemini(function (prev) { return applyGeminiSnapResponse(prev, null, 'network'); });
             });
         }
-        pullGemini();
-        const timer = window.setInterval(pullGemini, LIVE_POLL_MS);
+        pullGemini(geminiTick > 0);
+        const timer = window.setInterval(function () { pullGemini(false); }, LIVE_POLL_MS);
         return function () {
           alive = false;
           window.clearInterval(timer);
         };
-      }, [tick]);
+      }, [geminiTick]);
 
       // Gemini 侧：官方 CLI 只读查询（两池 × 周/5 小时，Host 侧缓存 10 分钟）
-      const initialGeminiCli = useState({ status: 'loading', data: null, fetchedAt: null, error: null });
+      const initialGeminiCli = useState({
+        status: 'loading', data: null, fetchedAt: null, error: null, lastSeen: {},
+      });
       const geminiCli = initialGeminiCli[0];
       const setGeminiCli = initialGeminiCli[1];
 
       useEffect(function () {
         let alive = true;
-        function pullGeminiCli() {
-          fetch(GEMINI_CLI_ROUTE, { headers: { accept: 'application/json' } })
-            .then(function (res) { return res.json(); })
+        function pullGeminiCli(force) {
+          fetchJson(GEMINI_CLI_ROUTE, force)
             .then(function (body) {
               if (!alive) return;
-              if (body && body.ok) {
-                setGeminiCli({ status: 'ok', data: body.data, fetchedAt: body.fetchedAt, error: null });
-              } else {
-                setGeminiCli({ status: 'error', data: null, fetchedAt: null, error: (body && body.error) || 'unknown' });
-              }
+              setGeminiCli(function (prev) { return applyGeminiCliResponse(prev, body, 'unknown'); });
             })
             .catch(function () {
-              if (alive) setGeminiCli({ status: 'error', data: null, fetchedAt: null, error: 'network' });
+              if (alive) setGeminiCli(function (prev) { return applyGeminiCliResponse(prev, null, 'network'); });
             });
         }
-        pullGeminiCli();
-        const timer = window.setInterval(pullGeminiCli, LIVE_POLL_MS);
+        pullGeminiCli(geminiTick > 0);
+        const timer = window.setInterval(function () { pullGeminiCli(false); }, LIVE_POLL_MS);
         return function () {
           alive = false;
           window.clearInterval(timer);
         };
-      }, [tick]);
-
-      // 把两个来源合并成「每池 × 每窗口」的实时值：CLI → IDE 快照 → 手动。
-      // 每个候选先判有效期（重置时刻已过就是过期），过期的一律不参与选择，
-      // 否则会出现「CLI 的 5h 过期了，却把仍然有效的 IDE 快照挤掉」。
-      function mergePoolSources(cliState, snapState) {
-        const now = Date.now();
-        const cliPools = cliState.status === 'ok' && cliState.data ? cliState.data.pools : null;
-        const snapPools = snapState.status === 'ok' && snapState.data ? snapState.data.pools : null;
-        const snapAt = snapState.status === 'ok' && snapState.data && snapState.data.snapshotAt
-          ? Date.parse(snapState.data.snapshotAt)
-          : null;
-        function fresh(cand) {
-          if (!cand || typeof cand.remainPct !== 'number') return false;
-          const resetAt = cand.resetsAt ? Date.parse(cand.resetsAt) : null;
-          return !resetAt || resetAt > now;
-        }
-        const out = {};
-        for (let i = 0; i < GEMINI_POOLS.length; i += 1) {
-          const key = GEMINI_POOLS[i][0];
-          const cli = cliPools && cliPools[key] ? cliPools[key] : null;
-          const snap = snapPools && snapPools[key] ? snapPools[key] : null;
-          const entry = {};
-          const windows = ['fiveH', 'weekly'];
-          for (let j = 0; j < windows.length; j += 1) {
-            const wk = windows[j];
-            const c = cli && cli[wk] && typeof cli[wk].remainPct === 'number'
-              ? { remainPct: cli[wk].remainPct, resetsAt: cli[wk].resetsAt, at: cliState.fetchedAt, source: 'cli' }
-              : null;
-            // IDE 快照只有 5 小时窗口一个池值（旧结构），周额度它没有
-            const s = wk === 'fiveH' && snap && typeof snap.remainPct === 'number'
-              ? { remainPct: snap.remainPct, resetsAt: snap.resetsAt, at: snapAt, source: 'ide' }
-              : null;
-            const picked = fresh(c) ? c : fresh(s) ? s : null;
-            if (picked) {
-              entry[wk] = {
-                remainPct: picked.remainPct,
-                resetsAt: picked.resetsAt,
-                at: picked.at,
-                source: picked.source,
-                stale: false,
-              };
-            } else if (c || s) {
-              // 两个来源都过期：保留线索供界面标「待确认」，但不参与额度判定
-              const dead = c || s;
-              entry[wk] = {
-                remainPct: dead.remainPct,
-                resetsAt: dead.resetsAt,
-                at: dead.at,
-                source: dead.source,
-                stale: true,
-              };
-            }
-          }
-          if (entry.fiveH || entry.weekly) out[key] = entry;
-        }
-        return out;
-      }
+      }, [geminiTick]);
 
       function applyActivity(snapshot) {
         setState(function (prev) {
@@ -1115,7 +1287,8 @@ window.__ModuleLoader__.load({
             const key = SUBSCRIPTIONS[i].id;
             draft.subs[key] = prev.subs[key] ? Object.assign({}, emptySub(), prev.subs[key]) : emptySub();
           }
-          const targets = ['chatgpt-plus', 'gemini-ai-pro'];
+          // 仅给单窗口模型的订阅自动起 5h 计时；Gemini 走分池模型，不写 windowStartedAt 以免卡进待确认
+          const targets = ['chatgpt-plus'];
           for (let i = 0; i < targets.length; i += 1) {
             const id = targets[i];
             const entry = snapshot[id];
@@ -1198,23 +1371,26 @@ window.__ModuleLoader__.load({
       }
 
       // 派生数据（不使用 useMemo）
-      const liveRows = buildLiveRows(live);
-      const codexRows = buildCodexRows(codex);
+      const liveRows = buildLiveRows(live, now);
+      const codexRows = buildCodexRows(codex, now);
       const liveBySub = { 'opencode-go': liveRows, 'chatgpt-plus': codexRows };
-      const geminiPools = mergePoolSources(geminiCli, gemini);
+      const geminiPools = mergePoolSources(geminiCli, gemini, now);
+      const hasGeminiLive = geminiCli.status === 'ok' || gemini.status === 'ok';
       const geminiSnapshotAt =
         gemini.status === 'ok' && gemini.data && gemini.data.snapshotAt
-          ? Date.parse(gemini.data.snapshotAt)
+          ? parseIso(gemini.data.snapshotAt)
           : null;
       const geminiCliAt = geminiCli.status === 'ok' ? geminiCli.fetchedAt : null;
 
       const evals = SUBSCRIPTIONS.map(function (meta) {
+        const isPoolSub = meta.id === 'gemini-ai-pro';
         const st = state.subs[meta.id] ? Object.assign({}, emptySub(), state.subs[meta.id]) : emptySub();
         const base = evaluateSub(
           st,
           now,
-          meta.id === 'gemini-ai-pro' ? geminiPools : null,
-          meta.id === 'gemini-ai-pro' ? geminiCliAt || geminiSnapshotAt : null,
+          isPoolSub ? geminiPools : null,
+          isPoolSub ? (geminiCliAt || geminiSnapshotAt) : null,
+          isPoolSub,
         );
         // OpenCode 走官方接口，ChatGPT 走 Codex 会话快照；拿到数据就以官方为准
         const rows = liveBySub[meta.id];
@@ -1222,12 +1398,23 @@ window.__ModuleLoader__.load({
 
         // 汇总只看还有效的窗口：过期的那条（重置时刻已过）不能代表当前额度
         const sum = summarizeLiveRows(rows, now);
+        if (sum.allStale && manualFallback[meta.id]) {
+          return {
+            meta: meta,
+            result: Object.assign({}, base, {
+              live: false,
+              allStale: true,
+              hasStaleLive: true,
+              liveRows: rows,
+            }),
+          };
+        }
         const status = sum.status;
         const nextAt = sum.nextAt;
         const isCodex = meta.id === 'chatgpt-plus';
         // Codex 的时效用「源快照采样时刻」，不是 Host 刚读文件的时刻
         const codexSampledAt = isCodex && codex.data && codex.data.sampledAt
-          ? Date.parse(codex.data.sampledAt)
+          ? parseIso(codex.data.sampledAt)
           : null;
 
         return {
@@ -1236,6 +1423,8 @@ window.__ModuleLoader__.load({
             status: status,
             quotaPct: sum.quotaPct,
             live: true,
+            allStale: sum.allStale,
+            hasStaleLive: false,
             liveRows: rows,
             liveFetchedAt: isCodex ? (codexSampledAt || codex.fetchedAt) : live.fetchedAt,
             liveSampled: isCodex,
@@ -1335,7 +1524,21 @@ window.__ModuleLoader__.load({
           expanded ? '收起' : '展开'),
       );
 
+      function refreshSub(id) {
+        if (id === 'opencode-go') setUsageTick(function (t) { return t + 1; });
+        else if (id === 'chatgpt-plus') setCodexTick(function (t) { return t + 1; });
+        else if (id === 'gemini-ai-pro') setGeminiTick(function (t) { return t + 1; });
+      }
+      function toggleManualFallback(id) {
+        setManualFallback(function (prev) {
+          const next = Object.assign({}, prev);
+          next[id] = !prev[id];
+          return next;
+        });
+      }
+
       const cards = evals.map(function (e) {
+        const isGemini = e.meta.id === 'gemini-ai-pro';
         return h(SubscriptionCard, {
           key: e.meta.id,
           meta: e.meta,
@@ -1346,15 +1549,14 @@ window.__ModuleLoader__.load({
             ? live.error
             : e.meta.id === 'chatgpt-plus' && codex.status === 'error'
               ? codex.error
-              : e.meta.id === 'gemini-ai-pro' && geminiCli.status === 'error'
-                ? geminiCli.error
-                : e.meta.id === 'gemini-ai-pro' && gemini.status === 'error'
-                  ? gemini.error
-                  : null,
+              : null,
+          geminiCliError: isGemini && geminiCli.status === 'error' ? geminiCli.error : null,
+          geminiSnapError: isGemini && gemini.status === 'error' ? gemini.error : null,
           geminiSnapshotAt: geminiSnapshotAt,
           geminiCliAt: geminiCliAt,
-          geminiLive: !!(e.meta.id === 'gemini-ai-pro' && geminiPools),
-          onRefreshLive: function () { setTick(tick + 1); },
+          geminiLive: isGemini && hasGeminiLive,
+          onRefreshLive: function () { refreshSub(e.meta.id); },
+          onToggleManualFallback: function () { toggleManualFallback(e.meta.id); },
           autoInfo: activity ? activity[e.meta.id] : null,
           autoTrack: !(state.subs[e.meta.id] && state.subs[e.meta.id].autoTrack === false),
           onToggleAuto: function () {
@@ -1420,7 +1622,7 @@ window.__ModuleLoader__.load({
           }, '关闭'),
         ),
 
-        lastCalibrated === null && !liveRows ? h('div', {
+        lastCalibrated === null && !liveRows && !codexRows && !hasGeminiLive ? h('div', {
           style: {
             fontSize: 11, lineHeight: 1.5, padding: '7px 9px', borderRadius: 8,
             background: 'var(--dsw-alias-bg-layer-2)', color: 'var(--dsw-alias-label-primary)',
@@ -1432,7 +1634,7 @@ window.__ModuleLoader__.load({
         h('div', { style: { fontSize: 10, lineHeight: 1.55, color: 'var(--dsw-alias-label-secondary)' } },
           '状态：正常（>40%）、注意（20%~40%）、偏低（<20%）、限流中、待确认（窗口走完待你核实）、未校准。'),
         h('div', { style: { fontSize: 10, lineHeight: 1.55, color: 'var(--dsw-alias-label-secondary)' } },
-          'OpenCode Go 与 ChatGPT Plus 为官方数据（前者实时接口、后者 Codex 会话快照）。Gemini AI Pro 在 Antigravity 里分「Gemini 池」与「Claude/GPT 池」，各有 5 小时与周额度，官方未开放读取接口，请在「设置 → 模型」看数值后点「校准」录入。数据仅存本机，密钥不出本机进程。'),
+          'OpenCode Go 与 ChatGPT Plus 为官方数据（前者实时接口、后者 Codex 会话快照）。Gemini AI Pro 在 Antigravity 里分「Gemini 池」与「Claude/GPT 池」，优先通过官方 CLI 自动读取，不可用时依次退回 IDE 本地快照与手动校准。数据仅存本机，密钥不出本机进程。'),
 
         h('div', { style: { display: 'flex', justifyContent: 'flex-end' } },
           h(ActionButton, {
@@ -1451,6 +1653,25 @@ window.__ModuleLoader__.load({
           style: { position: 'absolute', width: 1, height: 1, overflow: 'hidden', clip: 'rect(0,0,0,0)' },
         }, liveSummary),
       );
+    }
+
+    if (typeof globalThis !== 'undefined' && typeof globalThis.__DSH_MULTI_QUOTA_TEST__ === 'function') {
+      globalThis.__DSH_MULTI_QUOTA_TEST__({
+        fmtRemain: fmtRemain,
+        fmtDayClock: fmtDayClock,
+        parseIso: parseIso,
+        buildLiveRows: buildLiveRows,
+        buildCodexRows: buildCodexRows,
+        summarizeLiveRows: summarizeLiveRows,
+        manualPatch: manualPatch,
+        emptySub: emptySub,
+        emptyPool: emptyPool,
+        applyGeminiCliResponse: applyGeminiCliResponse,
+        applyGeminiSnapResponse: applyGeminiSnapResponse,
+        mergePoolSources: mergePoolSources,
+        evaluateSub: evaluateSub,
+        SourceBadge: SourceBadge,
+      });
     }
 
     return {

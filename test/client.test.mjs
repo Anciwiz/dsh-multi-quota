@@ -1,175 +1,281 @@
-// Client 半的回归测试：数据新鲜度汇总、来源回退顺序、手动校准与旧数据迁移。
-// 运行：node --test test/client.test.mjs
-// 切片后注入，只为验证纯逻辑，不渲染 React。
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import vm from 'node:vm'
 
-const CLIENT_SRC = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
-
-function extract(body, names) {
-  const factory = new Function(`${body}\nreturn { ${names.join(', ')} };`)
-  return factory()
+function runClientInSandbox(testHook) {
+  let registered = false
+  const mockReact = {
+    createElement(type, props, ...children) {
+      return { type, props, children }
+    },
+    useState(init) {
+      return [typeof init === 'function' ? init() : init, () => {}]
+    },
+    useEffect() {},
+  }
+  const sandbox = {
+    window: {
+      __ModuleLoader__: {
+        load(def) {
+          const plugin = def.factory((name) => {
+            if (name === 'react') return mockReact
+            throw new Error('unexpected require: ' + name)
+          })
+          if (plugin && typeof plugin.apply === 'function') registered = true
+        },
+      },
+      localStorage: {
+        getItem() {
+          return null
+        },
+        setItem() {},
+      },
+    },
+    globalThis: null,
+    Date,
+    Math,
+    Number,
+    String,
+    Object,
+    Array,
+    JSON,
+    isFinite,
+  }
+  sandbox.globalThis = sandbox
+  if (testHook !== undefined) sandbox.__DSH_MULTI_QUOTA_TEST__ = testHook
+  const code = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+  vm.runInNewContext(code, sandbox, { filename: 'client.js' })
+  return { registered }
 }
 
-// 从常量区到第一个 React 组件之间，全是纯函数（readJson 之类只在调用时才碰 localStorage）
-const HELPERS = (() => {
-  const a = CLIENT_SRC.indexOf('const AMBER = 20;')
-  const b = CLIENT_SRC.indexOf('function Dot(')
-  assert.ok(a >= 0 && b > a, '找不到 client.js 的纯函数区')
-  return extract(CLIENT_SRC.slice(a, b), [
-    'buildLiveRows',
-    'summarizeLiveRows',
-    'manualPatch',
-    'normalizePool',
-    'evaluateSub',
-  ])
-})()
-
-// mergePoolSources 在组件内部（第一个 React 组件之后），单独切一段，连带它要用的池常量
-const MERGE = (() => {
-  const a = CLIENT_SRC.indexOf('const GEMINI_POOLS')
-  const b = CLIENT_SRC.indexOf('const POOL_WINDOWS')
-  const c = CLIENT_SRC.indexOf('function mergePoolSources')
-  const d = CLIENT_SRC.indexOf('function applyActivity')
-  assert.ok(a >= 0 && b > a, '找不到 GEMINI_POOLS')
-  assert.ok(c >= 0 && d > c, '找不到 mergePoolSources')
-  return extract(CLIENT_SRC.slice(a, b) + CLIENT_SRC.slice(c, d), ['mergePoolSources'])
-})()
-
-const NOW = Date.parse('2026-11-30T10:00:00Z')
-const future = '2026-12-06T07:44:40Z'
-const past = '2026-11-30T09:30:00Z'
-// mergePoolSources 内部用真实时钟判断有效期，这三条用相对当前时间的时刻
-const realRecentPast = new Date(Date.now() - 3600 * 1000).toISOString()
-const realFuture = new Date(Date.now() + 6 * 24 * 3600 * 1000).toISOString()
-
-test('OpenCode：跨过重置点的缓存行标为过期', () => {
-  const rows = HELPERS.buildLiveRows({
-    status: 'ok',
-    fetchedAt: '2026-11-30T09:59:00Z',
-    data: {
-      rolling: { status: 'rate-limited', used: 100, resetsAt: past },
-      weekly: { status: 'ok', used: 40, resetsAt: future },
-      monthly: { status: 'ok', used: 20, resetsAt: '2026-12-16T15:06:25Z' },
-    },
-  }, NOW)
-  assert.deepEqual(rows.map((r) => r.stale), [true, false, false])
-})
-
-test('汇总忽略过期行：限流状态和最低值都不受污染', () => {
-  const rows = HELPERS.buildLiveRows({
-    status: 'ok',
-    data: {
-      rolling: { status: 'rate-limited', used: 100, resetsAt: past },
-      weekly: { status: 'ok', used: 40, resetsAt: future },
-      monthly: { status: 'ok', used: 20, resetsAt: '2026-12-16T15:06:25Z' },
-    },
-  }, NOW)
-  const sum = HELPERS.summarizeLiveRows(rows, NOW)
-  assert.equal(sum.quotaPct, 60)
-  assert.equal(sum.status, 'ok')
-  assert.equal(sum.nextAt, Date.parse(future))
-})
-
-test('汇总：全部过期时只能「待确认」', () => {
-  const rows = HELPERS.buildLiveRows({
-    status: 'ok',
-    data: {
-      rolling: { status: 'rate-limited', used: 100, resetsAt: '2026-11-30T09:00:00Z' },
-      weekly: { status: 'ok', used: 70, resetsAt: past },
-      monthly: { status: 'ok', used: 30, resetsAt: past },
-    },
-  }, NOW)
-  const sum = HELPERS.summarizeLiveRows(rows, NOW)
-  assert.equal(sum.status, 'pending')
-  assert.equal(sum.quotaPct, null)
-  assert.equal(sum.allStale, true)
-})
-
-test('汇总：有效窗口里只要有一个限流就报限流', () => {
-  const rows = HELPERS.buildLiveRows({
-    status: 'ok',
-    data: {
-      rolling: { status: 'rate-limited', used: 100, resetsAt: '2026-11-30T12:00:00Z' },
-      weekly: { status: 'ok', used: 55, resetsAt: future },
-    },
-  }, NOW)
-  const sum = HELPERS.summarizeLiveRows(rows, NOW)
-  assert.equal(sum.status, 'limited')
-  assert.equal(sum.quotaPct, 0)
-})
-
-test('Gemini：CLI 优先于 IDE 快照', () => {
-  const cli = {
-    status: 'ok',
-    fetchedAt: Date.now() - 60000,
-    data: { pools: { gemini: { weekly: { remainPct: 93, resetsAt: future }, fiveH: { remainPct: 80, resetsAt: future } } } },
-  }
-  const snap = {
-    status: 'ok',
-    data: { snapshotAt: new Date(Date.now() - 300000).toISOString(), pools: { gemini: { remainPct: 97.8, resetsAt: future } } },
-  }
-  const merged = MERGE.mergePoolSources(cli, snap)
-  assert.equal(merged.gemini.fiveH.source, 'cli')
-  assert.equal(merged.gemini.fiveH.remainPct, 80)
-  assert.equal(merged.gemini.weekly.source, 'cli')
-})
-
-test('Gemini：CLI 的窗口过期后回落到 IDE 快照（仅 5 小时窗口）', () => {
-  const cli = {
-    status: 'ok',
-    fetchedAt: Date.now() - 60000,
-    data: { pools: { gemini: { weekly: { remainPct: 93, resetsAt: future }, fiveH: { remainPct: 80, resetsAt: realRecentPast } } } },
-  }
-  const snap = {
-    status: 'ok',
-    data: { snapshotAt: new Date(Date.now() - 300000).toISOString(), pools: { gemini: { remainPct: 97.8, resetsAt: realFuture } } },
-  }
-  const merged = MERGE.mergePoolSources(cli, snap)
-  assert.equal(merged.gemini.fiveH.source, 'ide')
-  assert.equal(merged.gemini.fiveH.remainPct, 97.8)
-})
-
-test('Gemini：两个来源都过期时保留线索但标 stale', () => {
-  const cli = {
-    status: 'ok',
-    fetchedAt: Date.now() - 60000,
-    data: { pools: { gemini: { weekly: { remainPct: 93, resetsAt: realRecentPast }, fiveH: { remainPct: 80, resetsAt: realRecentPast } } } },
-  }
-  const snap = {
-    status: 'ok',
-    data: { snapshotAt: new Date(Date.now() - 300000).toISOString(), pools: { gemini: { remainPct: 97.8, resetsAt: realRecentPast } } },
-  }
-  const merged = MERGE.mergePoolSources(cli, snap)
-  assert.equal(merged.gemini.fiveH.stale, true)
-  assert.equal(merged.gemini.weekly.stale, true)
-  assert.equal(merged.gemini.fiveH.remainPct, 80)
-})
-
-test('手动校准：清掉已过期的重置时刻，保留仍有效的', () => {
-  const cleared = HELPERS.manualPatch({ fiveH: 50, fiveHAt: Date.parse(past), fiveHCalibratedAt: 1 }, 'fiveH', 65, NOW)
-  assert.equal(cleared.fiveH, 65)
-  assert.equal(cleared.fiveHAt, null)
-  assert.equal(cleared.fiveHCalibratedAt, NOW)
-
-  const kept = HELPERS.manualPatch({ fiveH: 50, fiveHAt: Date.parse(future) }, 'fiveH', 65, NOW)
-  assert.equal(kept.fiveHAt, undefined, '仍然有效的重置时刻不该被改写')
-
-  // 字符串形式的重置时刻也要能判过期
-  const fromString = HELPERS.manualPatch({ fiveH: 50, fiveHAt: past }, 'fiveH', 65, NOW)
-  assert.equal(fromString.fiveHAt, null)
-})
-
-test('旧数据迁移：fiveHManualAt 变成校准时刻', () => {
-  const pool = HELPERS.normalizePool({ fiveH: 50, fiveHManualAt: 1234, weekly: 60 })
-  assert.equal(pool.fiveH, 50)
-  assert.equal(pool.fiveHCalibratedAt, 1234)
-  assert.equal(pool.fiveHAt, null)
-  assert.equal(pool.weekly, 60)
-  assert.equal(pool.weeklyCalibratedAt, null)
-  assert.deepEqual(HELPERS.normalizePool(null), {
-    fiveH: null, fiveHAt: null, fiveHCalibratedAt: null,
-    weekly: null, weeklyAt: null, weeklyCalibratedAt: null,
+function loadClientHelpers() {
+  let exported = null
+  const { registered } = runClientInSandbox((api) => {
+    exported = api
   })
+  assert.equal(registered, true)
+  assert.ok(exported, 'client test helpers should be exported')
+  return exported
+}
+
+const client = loadClientHelpers()
+
+test('non-function globalThis.__DSH_MULTI_QUOTA_TEST__ does not break module registration', () => {
+  const { registered } = runClientInSandbox(true)
+  assert.equal(registered, true)
+})
+
+test('SourceBadge hides badge for manual rows and renders CLI/IDE badges only', () => {
+  assert.equal(client.SourceBadge({ source: null }), null)
+  assert.equal(client.SourceBadge({ source: undefined }), null)
+  assert.equal(client.SourceBadge({ source: 'manual' }), null)
+  const cli = client.SourceBadge({ source: 'cli' })
+  assert.equal(cli.children[0], '官方 CLI')
+  const ide = client.SourceBadge({ source: 'ide' })
+  assert.equal(ide.children[0], 'IDE 缓存')
+})
+
+test('fmtRemain formats multi-day reset durations cleanly', () => {
+  assert.equal(client.fmtRemain(45 * 1000), '45 秒')
+  assert.equal(client.fmtRemain(25 * 60 * 1000), '25 分')
+  assert.equal(client.fmtRemain((3 * 3600 + 15 * 60) * 1000), '3 小时 15 分')
+  assert.equal(client.fmtRemain(48 * 3600 * 1000), '2 天')
+  assert.equal(client.fmtRemain((5 * 24 + 6) * 3600 * 1000), '5 天 6 小时')
+})
+
+test('buildLiveRows and summarizeLiveRows expire cached OpenCode windows and aggregate rate-limit separately', () => {
+  const now = Date.parse('2026-11-30T12:00:00Z')
+  const live = {
+    status: 'ok',
+    data: {
+      rolling: { used: 100, status: 'rate-limited', resetsAt: '2026-11-30T11:59:00Z' },
+      weekly: { used: 30, status: 'ok', resetsAt: '2026-12-05T00:00:00Z' },
+      monthly: { used: 20, status: 'rate-limited', resetsAt: '2026-12-30T00:00:00Z' },
+    },
+  }
+  const rows = client.buildLiveRows(live, now)
+  assert.equal(rows[0].stale, true)
+  assert.equal(rows[1].stale, false)
+  const sum = client.summarizeLiveRows(rows, now)
+  assert.equal(sum.allStale, false)
+  assert.equal(sum.quotaPct, 70)
+  assert.equal(sum.status, 'limited')
+})
+
+test('manualPatch clears expired resetAt and keeps still-valid resetAt', () => {
+  const now = Date.parse('2026-11-30T12:00:00Z')
+  const expired = client.manualPatch({ fiveH: 20, fiveHAt: now - 1000 }, 'fiveH', 65, now)
+  assert.equal(expired.fiveH, 65)
+  assert.equal(expired.fiveHAt, null)
+  assert.equal(expired.fiveHCalibratedAt, now)
+
+  const valid = client.manualPatch({ fiveH: 20, fiveHAt: now + 60_000 }, 'fiveH', 65, now)
+  assert.equal(valid.fiveH, 65)
+  assert.equal('fiveHAt' in valid, false)
+})
+
+test('mergePoolSources falls back to fresh IDE when CLI window is expired', () => {
+  const now = Date.parse('2026-11-30T12:00:00Z')
+  const cli = {
+    status: 'ok',
+    fetchedAt: now - 300_000,
+    data: {
+      pools: {
+        gemini: {
+          fiveH: { remainPct: 10, resetsAt: '2026-11-30T11:30:00Z' },
+          weekly: { remainPct: 80, resetsAt: '2026-12-06T00:00:00Z' },
+        },
+      },
+    },
+  }
+  const snap = {
+    status: 'ok',
+    data: {
+      snapshotAt: '2026-11-30T11:55:00Z',
+      pools: {
+        gemini: { remainPct: 90, resetsAt: '2026-11-30T16:30:00Z' },
+      },
+    },
+  }
+  const merged = client.mergePoolSources(cli, snap, now)
+  assert.equal(merged.gemini.fiveH.source, 'ide')
+  assert.equal(merged.gemini.fiveH.remainPct, 90)
+  assert.equal(merged.gemini.fiveH.stale, false)
+  assert.equal(merged.gemini.weekly.source, 'cli')
+  assert.equal(merged.gemini.weekly.remainPct, 80)
+})
+
+test('Gemini state sequence (full -> error -> partial ok -> full recovery) never resurrects older manual values', () => {
+  const st = client.emptySub()
+  // Manual weekly = 81% calibrated at 10:30, manual fiveH = 81% calibrated at 11:30
+  st.pools.gemini.weekly = 81
+  st.pools.gemini.weeklyCalibratedAt = Date.parse('2026-11-30T10:30:00Z')
+  st.pools.gemini.fiveH = 81
+  st.pools.gemini.fiveHCalibratedAt = Date.parse('2026-11-30T11:30:00Z')
+
+  let cliState = { status: 'loading', data: null, fetchedAt: null, error: null, lastSeen: {} }
+  let snapState = { status: 'loading', data: null, fetchedAt: null, error: null, lastSeen: {} }
+
+  // Step 1: Initial full CLI (fiveH resets 11:00, weekly resets 11:00) + newer IDE (fiveH resets 13:00)
+  cliState = client.applyGeminiCliResponse(cliState, {
+    ok: true,
+    fetchedAt: Date.parse('2026-11-30T10:40:00Z'),
+    data: {
+      pools: {
+        gemini: {
+          fiveH: { remainPct: 20, resetsAt: '2026-11-30T11:00:00Z' },
+          weekly: { remainPct: 55, resetsAt: '2026-11-30T11:00:00Z' },
+        },
+      },
+    },
+  })
+  snapState = client.applyGeminiSnapResponse(snapState, {
+    ok: true,
+    fetchedAt: Date.parse('2026-11-30T12:05:00Z'),
+    data: {
+      snapshotAt: '2026-11-30T12:00:00Z',
+      pools: {
+        gemini: { remainPct: 45, resetsAt: '2026-11-30T13:00:00Z', observedAt: '2026-11-30T12:00:00Z' },
+      },
+    },
+  })
+
+  // At 14:00 both sources are expired -> fiveH picks newer IDE 13:00 boundary, weekly keeps 11:00 boundary
+  const t14 = Date.parse('2026-11-30T14:00:00Z')
+  const merged1 = client.mergePoolSources(cliState, snapState, t14)
+  assert.equal(merged1.gemini.fiveH.stale, true)
+  assert.equal(merged1.gemini.fiveH.resetsAt, '2026-11-30T13:00:00Z')
+  const res1 = client.evaluateSub(st, t14, merged1, null, true)
+  assert.equal(res1.pools[0].rows[0].stale, true)
+  assert.equal(res1.pools[0].rows[1].stale, true)
+  assert.equal(res1.status, 'pending')
+
+  // Step 2: Both CLI & IDE fail -> neither fiveH nor weekly manual 81% resurrects
+  cliState = client.applyGeminiCliResponse(cliState, { ok: false, error: 'cli-timeout' })
+  snapState = client.applyGeminiSnapResponse(snapState, { ok: false, error: 'read-failed' })
+  const merged2 = client.mergePoolSources(cliState, snapState, t14)
+  const res2 = client.evaluateSub(st, t14, merged2, null, true)
+  assert.equal(res2.pools[0].rows[0].stale, true)
+  assert.equal(res2.pools[0].rows[1].stale, true)
+  assert.equal(res2.status, 'pending')
+
+  // Step 3: Partial CLI recovery returning ONLY fresh fiveH (weekly omitted!) -> old weekly 81% STILL stays hidden
+  cliState = client.applyGeminiCliResponse(cliState, {
+    ok: true,
+    fetchedAt: Date.parse('2026-11-30T14:05:00Z'),
+    data: {
+      pools: {
+        gemini: {
+          fiveH: { remainPct: 92, resetsAt: '2026-11-30T19:00:00Z' },
+          weekly: null,
+        },
+      },
+    },
+  })
+  const merged3 = client.mergePoolSources(cliState, snapState, Date.parse('2026-11-30T14:06:00Z'))
+  assert.equal(merged3.gemini.fiveH.stale, false)
+  assert.equal(merged3.gemini.fiveH.remainPct, 92)
+  assert.equal(merged3.gemini.weekly.stale, true)
+  const res3 = client.evaluateSub(st, Date.parse('2026-11-30T14:06:00Z'), merged3, null, true)
+  assert.equal(res3.pools[0].rows[0].remain, 92)
+  assert.equal(res3.pools[0].rows[1].stale, true)
+
+  // Step 4: Full CLI recovery returning both fresh fiveH & weekly
+  cliState = client.applyGeminiCliResponse(cliState, {
+    ok: true,
+    fetchedAt: Date.parse('2026-11-30T14:10:00Z'),
+    data: {
+      pools: {
+        gemini: {
+          fiveH: { remainPct: 90, resetsAt: '2026-11-30T19:00:00Z' },
+          weekly: { remainPct: 95, resetsAt: '2026-12-07T11:00:00Z' },
+        },
+      },
+    },
+  })
+  const merged4 = client.mergePoolSources(cliState, snapState, Date.parse('2026-11-30T14:11:00Z'))
+  const res4 = client.evaluateSub(st, Date.parse('2026-11-30T14:11:00Z'), merged4, null, true)
+  assert.equal(res4.pools[0].rows[0].remain, 90)
+  assert.equal(res4.pools[0].rows[1].remain, 95)
+  assert.equal(res4.pools[0].rows[1].stale, false)
+  assert.equal(res4.status, 'ok')
+})
+
+test('IDE per-pool observedAt lets newer manual calibration on unchanged pool win even when another pool advances snapshotAt', () => {
+  const now = Date.parse('2026-11-30T14:00:00Z')
+  const st = client.emptySub()
+  st.pools.gemini.fiveH = 66
+  st.pools.gemini.fiveHCalibratedAt = Date.parse('2026-11-30T12:30:00Z')
+
+  const snapState = client.applyGeminiSnapResponse(
+    { status: 'loading', data: null, fetchedAt: null, error: null, lastSeen: {} },
+    {
+      ok: true,
+      fetchedAt: now,
+      data: {
+        snapshotAt: '2026-11-30T13:55:00Z',
+        pools: {
+          gemini: { remainPct: 4, resetsAt: '2026-11-30T16:00:00Z', observedAt: '2026-11-30T11:00:00Z' },
+          gpt: { remainPct: 70, resetsAt: '2026-11-30T17:00:00Z', observedAt: '2026-11-30T13:55:00Z' },
+        },
+      },
+    },
+  )
+  const merged = client.mergePoolSources({ status: 'error', lastSeen: {} }, snapState, now)
+  const res = client.evaluateSub(st, now, merged, null, true)
+  assert.equal(res.pools[0].rows[0].remain, 66)
+  assert.equal(res.pools[0].rows[0].source, 'manual')
+  assert.equal(res.pools[1].rows[0].remain, 70)
+  assert.equal(res.pools[1].rows[0].source, 'ide')
+})
+
+test('evaluateSub ignores stale single-window windowStartedAt on pool subscriptions (Gemini)', () => {
+  const now = Date.parse('2026-11-30T12:00:00Z')
+  const st = client.emptySub()
+  st.windowStartedAt = now - 6 * 3600 * 1000 // > 5h ago
+  const res = client.evaluateSub(st, now, {}, null, true)
+  assert.equal(res.status, 'unknown')
+  assert.equal(res.windowEnded, false)
+  assert.equal(res.windowRemainingMs, null)
 })

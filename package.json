@@ -1,6 +1,6 @@
 {
   "name": "dsh-multi-quota",
-  "version": "1.9.4",
+  "version": "1.9.5",
   "description": "多订阅 AI 额度与重置监控：OpenCode Go / ChatGPT Plus / Gemini AI Pro 三合一悬浮看板",
   "type": "module",
   "license": "MIT",
@@ -26,7 +26,7 @@
     "dsh": ">=0.2.2-rc.5"
   },
   "scripts": {
-    "test": "node --test test/host.test.mjs test/client.test.mjs",
+    "test": "node --test test/*.test.mjs",
     "check:release": "node scripts/release-check.mjs --strict"
   },
   "exports": {
