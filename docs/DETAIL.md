@@ -146,3 +146,16 @@ Claude/GPT 池两项均 100%，`reset_time` 为 1970-01-01（表示未使用，�
 | `GET /quota-monitor/activity` | 20s | 两家客户端最近一次活动时间（半自动起窗口） |
 
 五条路由都只在本机回环可达，返回 `{ ok, fetchedAt, data }` 或 `{ ok:false, error }`；错误码是固定短名，不含路径与凭证。
+
+`HEAD` 请求在拿到第一份数据之前直接回 `204`，不会为了响应头部去抓取额度；缓存热了以后 `HEAD` 与 `GET` 共用同一份缓存。除 `GET`/`HEAD` 外的其余方法回 `405`。
+
+## 测试
+
+```bash
+npm test   # = node --test test/host.test.mjs test/client.test.mjs
+```
+
+- `test/host.test.mjs`：五条路由注册、`HEAD` 冷缓存短路、非 GET/HEAD 回 405、Codex 按额度事件时间选快照并回退 mtime、Gemini 池的最低余量与重置时刻配对、CLI 窗口类型与边界、未知分桶不污染 Claude/GPT 池、错误码白名单。
+- `test/client.test.mjs`：缓存行跨过重置点标为过期、汇总忽略过期行、全部过期判「待确认」、限流标记独立聚合、CLI → IDE → 手动回退、双源过期保留 `stale` 线索、重新校准清掉过期重置时刻、旧数据字段迁移。
+
+两份测试都不依赖外部服务：宿主测试用假 `ctx`（只实现 `webServer.register`、`effect`、`logger`），客户端测试把纯函数段用 `new Function` 切出来跑。`node --check` 与 `git diff --check` 也应保持干净。

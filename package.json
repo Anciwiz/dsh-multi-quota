@@ -26,6 +26,7 @@
     "dsh": ">=0.2.2-rc.5"
   },
   "scripts": {
+    "test": "node --test test/host.test.mjs test/client.test.mjs",
     "check:release": "node scripts/release-check.mjs --strict"
   },
   "exports": {
