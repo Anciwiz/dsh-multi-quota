@@ -737,6 +737,16 @@ function loadGeminiCli() {
 
 // ---- 路由 ----
 
+// HEAD 只用来探活，不该触发昂贵的取数（尤其 Gemini CLI 要起 agy 子进程）。
+// 缓存为空时回 204：「服务在，但还没值」，也不去加载。
+function headWithoutPayload(req, res, cache) {
+  if (req.method !== 'HEAD') return false
+  if (cache.payload !== null) return false
+  res.statusCode = 204
+  res.end()
+  return true
+}
+
 function sendJson(res, body) {
   res.setHeader('content-type', 'application/json; charset=utf-8')
   res.setHeader('cache-control', 'no-store')
@@ -754,6 +764,7 @@ export function apply(ctx) {
           sendJson(res, {})
           return
         }
+        if (headWithoutPayload(req, res, usageCache)) return
         try {
           const now = Date.now()
           if (usageCache.payload === null || now - usageCache.at >= USAGE_CACHE_MS) {
@@ -778,6 +789,7 @@ export function apply(ctx) {
           sendJson(res, {})
           return
         }
+        if (headWithoutPayload(req, res, activityCache)) return
         try {
           const now = Date.now()
           if (activityCache.payload === null || now - activityCache.at >= ACTIVITY_CACHE_MS) {
@@ -802,6 +814,7 @@ export function apply(ctx) {
           sendJson(res, {})
           return
         }
+        if (headWithoutPayload(req, res, codexCache)) return
         try {
           const now = Date.now()
           if (codexCache.payload === null || now - codexCache.at >= CODEX_CACHE_MS) {
@@ -826,6 +839,7 @@ export function apply(ctx) {
           sendJson(res, {})
           return
         }
+        if (headWithoutPayload(req, res, geminiCache)) return
         try {
           const cache = await loadGeminiSnapshot()
           sendJson(res, { ok: true, fetchedAt: cache.at, data: cache.payload })
@@ -846,6 +860,7 @@ export function apply(ctx) {
           sendJson(res, {})
           return
         }
+        if (headWithoutPayload(req, res, geminiCliCache)) return
         try {
           const cache = await loadGeminiCli()
           sendJson(res, { ok: true, fetchedAt: cache.at, data: cache.payload })
