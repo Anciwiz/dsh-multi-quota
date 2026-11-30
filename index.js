@@ -236,6 +236,16 @@ function normalizeWindow(raw) {
   }
 }
 
+// 额度事件自身的时间戳（epoch ms）。旧版本会话可能没有，返回 null 由调用方退回 mtime。
+function eventTimeOf(record) {
+  if (!record || typeof record !== 'object') return null
+  const nested = record.payload && typeof record.payload === 'object' ? record.payload.timestamp : null
+  const raw = record.timestamp || nested
+  if (typeof raw !== 'string') return null
+  const at = Date.parse(raw)
+  return Number.isFinite(at) ? at : null
+}
+
 async function fetchCodexLimits() {
   const files = await listRollouts(join(HOME, '.codex', 'sessions'), 0, [])
   if (!files.length) throw new Error('no-sessions')
@@ -247,6 +257,9 @@ async function fetchCodexLimits() {
   if (!timed.length) throw new Error('no-sessions')
   timed.sort((a, b) => b.at - a.at)
 
+  // 每个会话文件里取最后一条 rate_limits，再跨文件比较「事件自身的时间戳」。
+  // 文件 mtime 会因后续追加写入而前移，拿它排序会把旧额度事件当成最新采样。
+  const candidates = []
   for (const item of timed.slice(0, 6)) {
     let text
     try {
@@ -267,16 +280,37 @@ async function fetchCodexLimits() {
       if (!limits || typeof limits !== 'object') continue
       const primary = normalizeWindow(limits.primary)
       const secondary = normalizeWindow(limits.secondary)
-      if (!primary && !secondary) continue
-      return {
-        planType: typeof limits.plan_type === 'string' ? limits.plan_type : null,
+      if (!primary && !secondary) break
+      const eventAt = eventTimeOf(record)
+      candidates.push({
+        sampledAt: eventAt !== null ? eventAt : item.at,
         primary: primary,
         secondary: secondary,
-        sampledAt: new Date(item.at).toISOString(),
-      }
+        planType: typeof limits.plan_type === 'string' ? limits.plan_type : null,
+      })
+      break
     }
   }
-  throw new Error('no-rate-limits')
+  const best = chooseLatestRateLimits(candidates)
+  if (!best) throw new Error('no-rate-limits')
+  return best
+}
+
+// 跨会话比较：只看额度事件自己的时间戳，取最新那一条。
+// 分开成纯函数，便于用合成数据验证「新文件里的旧事件不能赢过旧文件里的新事件」。
+function chooseLatestRateLimits(candidates) {
+  let best = null
+  for (const candidate of candidates) {
+    if (!candidate || !Number.isFinite(candidate.sampledAt)) continue
+    if (!best || candidate.sampledAt > best.sampledAt) best = candidate
+  }
+  if (!best) return null
+  return {
+    planType: best.planType,
+    primary: best.primary,
+    secondary: best.secondary,
+    sampledAt: new Date(best.sampledAt).toISOString(),
+  }
 }
 
 // ---- Gemini AI Pro 额度（Antigravity IDE 的本地状态快照）----
@@ -418,13 +452,13 @@ function groupPools(models) {
   for (const key of Object.keys(buckets)) {
     const list = buckets[key]
     if (!list.length) continue
-    let remainPct = list[0].remainPct
-    let resetsAt = list[0].resetsAt
+    // 余量和重置时刻必须取自同一条记录：分别取「最低余量」和「最早重置」
+    // 会拼出一条任何模型都没有的读数，前端还会拿那个假时刻把有效观测判成过期。
+    let min = list[0]
     for (const model of list) {
-      if (model.remainPct < remainPct) remainPct = model.remainPct
-      if (model.resetsAt && (!resetsAt || model.resetsAt < resetsAt)) resetsAt = model.resetsAt
+      if (model.remainPct < min.remainPct) min = model
     }
-    pools[key] = { remainPct, resetsAt, models: list.length }
+    pools[key] = { remainPct: min.remainPct, resetsAt: min.resetsAt, models: list.length }
   }
   return Object.keys(pools).length ? pools : null
 }

@@ -136,20 +136,25 @@ window.__ModuleLoader__.load({
         && d.getDate() === t.getDate();
       return sameDay ? fmtClock(ts) : (d.getMonth() + 1) + '/' + d.getDate() + ' ' + fmtClock(ts);
     }
-    // 官方响应 → 展示行；percent 是「已用」，这里转成「剩余」
-    function buildLiveRows(live) {
+    // 官方响应 → 展示行；percent 是「已用」，这里转成「剩余」。
+    // 已跨过重置点的缓存行（Host 缓存 60 秒，重置那一刻可能还留着旧响应）标为过期，
+    // 否则重置前的「限流中」会继续挂在卡片上。
+    function buildLiveRows(live, nowArg) {
       if (!live || live.status !== 'ok' || !live.data) return null;
+      const now = typeof nowArg === 'number' ? nowArg : Date.now();
       const rows = [];
       for (let i = 0; i < LIVE_LABELS.length; i += 1) {
         const key = LIVE_LABELS[i][0];
         const win = live.data[key];
         if (!win) continue;
+        const resetAt = win.resetsAt ? Date.parse(win.resetsAt) : null;
         rows.push({
           key: key,
           label: LIVE_LABELS[i][1],
           remain: clamp(100 - win.used, 0, 100),
-          resetAt: win.resetsAt ? Date.parse(win.resetsAt) : null,
+          resetAt: resetAt,
           rateLimited: win.status === 'rate-limited',
+          stale: !!(resetAt && resetAt <= now),
         });
       }
       return rows.length ? rows : null;
