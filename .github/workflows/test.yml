@@ -21,5 +21,6 @@ jobs:
           node-version: ${{ matrix.node }}
       # 插件本体零依赖，测试只用 node:test，故无需 install
       - run: npm test
-      - name: 索引与源码版本一致
-        run: node scripts/release-check.mjs --strict
+      # 发布流程中源码版本会短暂领先索引（先发 npm 再上索引），故 CI 只做提示，不拦红
+      - name: 索引与源码版本一致性（提示）
+        run: node scripts/release-check.mjs
