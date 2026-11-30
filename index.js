@@ -1235,6 +1235,8 @@ function parseCliUsage(payload) {
   }
 
   let matchedKnownBucket = false
+  // 按「池:窗口」记录已出现的已知桶：只要规范已知桶存在（即便禁用或无百分比），就不允许未知桶越权补位
+  const seenKnownSlots = new Set()
 
   // 第一遍：只认四个已知桶 ID，它们的值永远优先
   for (const group of data.groups) {
@@ -1245,12 +1247,13 @@ function parseCliUsage(payload) {
       const target = CLI_BUCKETS[String(bucket.id || '')]
       if (target) {
         matchedKnownBucket = true
+        seenKnownSlots.add(target.pool + ':' + target.win)
         accept(bucket, target, false)
       }
     }
   }
-  // 第二遍：未知 ID 只在分组归属明确、window 明确，且该窗口还没有已知桶时补位，
-  // 绝不覆盖已有数值（旧版会按出现顺序互相覆盖，导致假高读数）
+  // 第二遍：未知 ID 只在分组归属明确、window 明确，且对应已知桶完全缺席时补位，
+  // 绝不覆盖已有数值，也不替代已明确禁用或无百分比的已知桶
   for (const group of data.groups) {
     if (!group || typeof group !== 'object') continue
     const groupName = String(group.name || '')
@@ -1265,6 +1268,7 @@ function parseCliUsage(payload) {
       else if (bucket.window === '5h') win = 'fiveH'
       else continue
       matchedKnownBucket = true
+      if (seenKnownSlots.has(groupPool + ':' + win)) continue
       accept(bucket, { pool: groupPool, win }, true)
     }
   }

@@ -121,6 +121,47 @@ test('agy 已知桶被禁用或只返回 remaining_amount → cli-no-quota（不
   assert.throws(() => parseCliUsage(fallbackWindowDisabled), /cli-no-quota/)
 })
 
+test('agy 已知桶明确禁用或仅有 remaining_amount 时，同窗口未知桶不得越权补位', () => {
+  const disabledWithUnknownSibling = {
+    status: 'SUCCESS',
+    command: {
+      data: {
+        groups: [
+          {
+            name: 'Gemini',
+            buckets: [
+              { id: 'gemini-5h', window: '5h', disabled: true, remaining_fraction: 0.5 },
+              { id: 'unknown-5h', window: '5h', remaining_fraction: 0.91 },
+              { id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.7 },
+            ],
+          },
+        ],
+      },
+    },
+  }
+  const parsed = parseCliUsage(disabledWithUnknownSibling)
+  assert.equal(parsed.pools.gemini.fiveH, null)
+  assert.equal(parsed.pools.gemini.weekly.remainPct, 70)
+
+  const amountOnlyWithUnknownSibling = {
+    status: 'SUCCESS',
+    command: {
+      data: {
+        groups: [
+          {
+            name: 'Gemini',
+            buckets: [
+              { id: 'gemini-5h', window: '5h', remaining_amount: 42 },
+              { id: 'unknown-5h', window: '5h', remaining_fraction: 0.91 },
+            ],
+          },
+        ],
+      },
+    },
+  }
+  assert.throws(() => parseCliUsage(amountOnlyWithUnknownSibling), /cli-no-quota/)
+})
+
 test('agy 桶名与 window 全部改名 → cli-format-mismatch（不是「没有额度」）', () => {
   const renamed = JSON.parse(fixture('agy-usage.json'))
   for (const group of renamed.command.data.groups) {
