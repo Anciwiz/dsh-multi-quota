@@ -59,7 +59,7 @@ https://raw.githubusercontent.com/Anciwiz/dsh-multi-quota/main/market/index.json
 
 ```
 插件 → 添加插件 → 本地目录 → 选中本仓库根目录
-插件 → 添加插件 → git+https://github.com/Anciwiz/dsh-multi-quota.git#v1.9.5
+插件 → 添加插件 → git+https://github.com/Anciwiz/dsh-multi-quota.git#v1.9.6
 ```
 
 装完若面板没出现，按 `Ctrl+Shift+R` 硬刷新页面加载新的客户端 bundle。

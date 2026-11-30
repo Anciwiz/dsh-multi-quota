@@ -39,7 +39,7 @@ or from npm / git / a local checkout:
 
 ```
 Plugins → Add plugin → dsh-multi-quota
-Plugins → Add plugin → git+https://github.com/Anciwiz/dsh-multi-quota.git#v1.9.5
+Plugins → Add plugin → git+https://github.com/Anciwiz/dsh-multi-quota.git#v1.9.6
 Plugins → Add plugin → local directory (this repository)
 ```
 
