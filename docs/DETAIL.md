@@ -164,3 +164,8 @@ npm test   # = node --test test/*.test.mjs
 - `test/contract.test.mjs`（9 条）：UserStatus 金标样本、两池配对、契约漂移哨兵、`agy` 四桶样本（1970 归一为 null）、已知桶禁用或只有 `remaining_amount` 判 `cli-no-quota`、已知桶占位时未知桶不越权补位、桶名与 window 全改判 `cli-format-mismatch`、缺 groups 报 `cli-no-usage-data`、`cliWindowOf` 边界（真 0 保留）。
 
 三份测试都不依赖外部服务，也不需要真实的订阅或 CLI：宿主测试注入假的 `ctx` 与临时目录，客户端测试用 `new Function` 切出纯函数段，契约测试只读合成样本。当前 **43/43 通过**，`node --check` 与 `git diff --check` 保持干净。CI（`.github/workflows/test.yml`）在 Ubuntu / Windows × Node 22 / 24 上矩阵执行 `npm test` 与索引一致性检查。
+
+## 分支约定
+
+- `main`：随时可装的版本，`plugin_manager` 与 npm 都以它为准。
+- `test/1.9.6-review-fixes`：1.9.6 修复的评审分支（`5742b1c` Codex 会话 mtime 排序 + CLI 无额度区分，`f2d3d86` 未知桶不越权补位），已快进合并进 `main`，分支保留备查与回滚：回滚用 `git revert 18a9a92 f2d3d86 5742b1c`，或直接切回 `203208a` 的发布态。
