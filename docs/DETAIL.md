@@ -60,6 +60,8 @@ Codex 在每轮对话结束时会把服务端返回的限流信息写进会话�
 - **跨站拒绝**：路由不带鉴权，但会读 `Sec-Fetch-Site`，`cross-site`/`same-site` 一律 403，且不触发加载；只有 `same-origin`、`none`（直接打开）与缺失该头的本机请求放行。这样外部页面即使猜到路径，也不能拿 `?force=1` 每 15 秒拉起一次 CLI 子进程。
 - **子进程环境收敛**：只放行 `PATH`/`TEMP`/`LC_*`/`AGY_*` 等，`GEMINI_`/`GOOGLE_` 前缀不再整体放行；另有 `CLI_ENV_DENY` 兜底，`GOOGLE_API_KEY`、`GEMINI_API_KEY`、`GOOGLE_APPLICATION_CREDENTIALS`、`OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`GITHUB_TOKEN` 永不透传。
 - **扫描有上限**：`listRollouts` 跳过符号链接、只收普通文件，最多 400 个会话文件；`fetchCodexLimitsFromDir` 跳过超过 64 MiB 的文件。
+- **按 mtime 排序后再截断**：候选文件先 `stat` 并按 mtime 倒序排，再取前 400 个，避免会话总数超过上限后就漏掉最近更新的那一个；目录枚举本身另设 4000 个条目的预算（按看过的目录项计，不只按收集到的 jsonl 计），防止塞满子目录的极端结构无限展开。
+- **CLI 桶的禁用与补位**：出现的已知桶 ID 即视为「该槽位已被上游认领」，即使它被禁用或只返回 `remaining_amount`，同窗口的未知桶也不得越权补位；这种情况报 `cli-no-quota`，只有结构完全对不上才报 `cli-format-mismatch`。
 - **平台相关的拼接**：`findAgyInPath` 用 `win32.join` / `posix.join` 按目标平台拼候选路径，POSIX 宿主上跑 Windows 用例也能通过。
 
 ## 界面
@@ -157,8 +159,8 @@ Claude/GPT 池两项均 100%，`reset_time` 为 1970-01-01（表示未使用，�
 npm test   # = node --test test/*.test.mjs
 ```
 
-- `test/host.test.mjs`（23 条）：响应脱敏（CLI 分组名、桶窗口、状态、`resetsAt`、`planType` 不外泄原始文本）、凭证 YAML 解析边界、`requestJson` 流中断、`normalizeWindow` 类型、过期时间戳、反向尾扫跨块与 UTF-8、**尾扫预算**（闲聊超过预算时保留上一条有效额度、待扫区间续扫、分割写入补全、读取失败不缓存为永久 null、跨第 6 个文件找最新）、protobuf 解码与浮点边界、池的余量与重置配对、`observeGeminiPools` 观测时间、`agy` 路径（含目标平台拼接）与子进程环境白名单 + 凭证拒绝名单、缓存加载器单飞与失败冷却、**HEAD 不触发冷加载**、**跨站 403 且不加载**、模块注册容错。
+- `test/host.test.mjs`（25 条）：响应脱敏（CLI 分组名、桶窗口、状态、`resetsAt`、`planType` 不外泄原始文本）、凭证 YAML 解析边界、`requestJson` 流中断、`normalizeWindow` 类型、过期时间戳、反向尾扫跨块与 UTF-8、**尾扫预算**（闲聊超过预算时保留上一条有效额度、待扫区间续扫、分割写入补全、读取失败不缓存为永久 null、跨第 6 个文件找最新）、protobuf 解码与浮点边界、池的余量与重置配对、`observeGeminiPools` 观测时间、`agy` 路径（含目标平台拼接）与子进程环境白名单 + 凭证拒绝名单、缓存加载器单飞与失败冷却、**HEAD 不触发冷加载**、**跨站 403 且不加载**、**mtime 排序先于 400 文件截断**（日期目录从新到旧、扁平目录里名字排最后但最新）、**枚举预算按目录项计**、模块注册容错。
 - `test/client.test.mjs`（9 条）：徽章显隐、剩余时长格式、过期窗口汇总与限流聚合、校准清理、CLI→IDE 回退、Gemini 状态序列（full → error → partial → full）不复活旧手动值、按池观测时间让新校准胜出、单窗口窗口过期不上聚合。
-- `test/contract.test.mjs`（7 条）：UserStatus 金标样本、两池配对、契约漂移哨兵、`agy` 四桶样本（1970 归一为 null）、桶名与 window 全改判 `cli-format-mismatch`、缺 groups 报 `cli-no-usage-data`、`cliWindowOf` 边界（真 0 保留）。
+- `test/contract.test.mjs`（9 条）：UserStatus 金标样本、两池配对、契约漂移哨兵、`agy` 四桶样本（1970 归一为 null）、已知桶禁用或只有 `remaining_amount` 判 `cli-no-quota`、已知桶占位时未知桶不越权补位、桶名与 window 全改判 `cli-format-mismatch`、缺 groups 报 `cli-no-usage-data`、`cliWindowOf` 边界（真 0 保留）。
 
-三份测试都不依赖外部服务，也不需要真实的订阅或 CLI：宿主测试注入假的 `ctx` 与临时目录，客户端测试用 `new Function` 切出纯函数段，契约测试只读合成样本。当前 **39/39 通过**，`node --check` 与 `git diff --check` 保持干净。CI（`.github/workflows/test.yml`）在 Ubuntu / Windows × Node 22 / 24 上矩阵执行 `npm test` 与索引一致性检查。
+三份测试都不依赖外部服务，也不需要真实的订阅或 CLI：宿主测试注入假的 `ctx` 与临时目录，客户端测试用 `new Function` 切出纯函数段，契约测试只读合成样本。当前 **43/43 通过**，`node --check` 与 `git diff --check` 保持干净。CI（`.github/workflows/test.yml`）在 Ubuntu / Windows × Node 22 / 24 上矩阵执行 `npm test` 与索引一致性检查。

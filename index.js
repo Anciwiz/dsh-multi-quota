@@ -353,7 +353,7 @@ function compareEntryNamesDesc(a, b) {
   return b.name.localeCompare(a.name, 'en', { numeric: true })
 }
 
-async function listRollouts(dir, depth, out, limit = CODEX_MAX_ENUM_FILES) {
+async function listRollouts(dir, depth, out, limit = CODEX_MAX_ENUM_FILES, budget = { left: CODEX_MAX_ENUM_FILES }) {
   let entries
   try {
     entries = await readdir(dir, { withFileTypes: true })
@@ -364,11 +364,15 @@ async function listRollouts(dir, depth, out, limit = CODEX_MAX_ENUM_FILES) {
   entries.sort(compareEntryNamesDesc)
   for (const entry of entries) {
     if (out.length >= limit) return out
+    // 枚举预算按「看过的目录项」计，而不是按收集到的 jsonl 数：
+    // 否则一个塞满子目录的极端目录仍能让枚举无限展开
+    if (budget.left <= 0) return out
+    budget.left -= 1
     // 不跟随符号链接：能写 ~/.codex 的进程不该借一个链接把扫描引到别处
     if (entry.isSymbolicLink()) continue
     const target = join(dir, entry.name)
     if (entry.isDirectory()) {
-      if (depth < 3) await listRollouts(target, depth + 1, out, limit)
+      if (depth < 3) await listRollouts(target, depth + 1, out, limit, budget)
     } else if (entry.isFile() && entry.name.endsWith('.jsonl')) {
       out.push(target)
     }

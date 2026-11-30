@@ -785,3 +785,21 @@ test('fetchCodexLimitsFromDir sorts candidates by mtime before applying the 400-
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('listRollouts spends its enumeration budget on visited entries, not on collected jsonl files', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-mq-budget-'))
+  try {
+    // 一个塞满子目录的极端结构：每个子目录都没有 jsonl，旧实现会一路枚举下去
+    for (let i = 0; i < 30; i += 1) {
+      mkdirSync(join(dir, `d${String(i).padStart(2, '0')}`, 'nested'), { recursive: true })
+    }
+    const budgeted = await host.listRollouts(dir, 0, [], 1000, { left: 5 })
+    assert.deepEqual(budgeted, [])
+    // 预算耗尽后不再继续枚举：把预算对象传进来应被原地扣减
+    const spend = { left: 5 }
+    await host.listRollouts(dir, 0, [], 1000, spend)
+    assert.equal(spend.left, 0)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

@@ -138,7 +138,7 @@ Host 侧注册五条只读路由，Client 侧用相对路径同源取数：
 ## 开发与测试
 
 ```bash
-npm test                                # 39 条测试，不依赖真实订阅与 CLI
+npm test                                # 43 条测试，不依赖真实订阅与 CLI
 npm run check:release -- --registry     # 源码 / 索引 / npm 版本一致性
 ```
 
