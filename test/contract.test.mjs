@@ -74,6 +74,53 @@ test('agy /usage 金标样本：两池四窗口，1970 当 null 而不是过期'
   assert.equal(parsed.pools.gpt.fiveH.resetsAt, null)
 })
 
+test('agy 已知桶被禁用或只返回 remaining_amount → cli-no-quota（不误报 cli-format-mismatch）', () => {
+  const disabledOnly = {
+    status: 'SUCCESS',
+    command: {
+      data: {
+        groups: [
+          {
+            name: 'Gemini',
+            buckets: [{ id: 'gemini-5h', window: '5h', disabled: true, remaining_fraction: 0.5 }],
+          },
+        ],
+      },
+    },
+  }
+  assert.throws(() => parseCliUsage(disabledOnly), /cli-no-quota/)
+
+  const amountOnly = {
+    status: 'SUCCESS',
+    command: {
+      data: {
+        groups: [
+          {
+            name: 'Gemini',
+            buckets: [{ id: 'gemini-weekly', window: 'weekly', remaining_amount: 100 }],
+          },
+        ],
+      },
+    },
+  }
+  assert.throws(() => parseCliUsage(amountOnly), /cli-no-quota/)
+
+  const fallbackWindowDisabled = {
+    status: 'SUCCESS',
+    command: {
+      data: {
+        groups: [
+          {
+            name: 'Gemini',
+            buckets: [{ id: 'gemini-custom', window: '5h', disabled: true }],
+          },
+        ],
+      },
+    },
+  }
+  assert.throws(() => parseCliUsage(fallbackWindowDisabled), /cli-no-quota/)
+})
+
 test('agy 桶名与 window 全部改名 → cli-format-mismatch（不是「没有额度」）', () => {
   const renamed = JSON.parse(fixture('agy-usage.json'))
   for (const group of renamed.command.data.groups) {

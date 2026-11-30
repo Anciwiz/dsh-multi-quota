@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { __test__ as host } from '../index.js'
@@ -714,4 +714,74 @@ test('route handler probes HEAD without invoking cold loader, denies force on HE
   const postRes = await invoke({ method: 'POST', url: '/quota-monitor/gemini-cli', headers: {} })
   assert.equal(postRes.statusCode, 405)
   assert.equal(postRes.headers.allow, 'GET, HEAD')
+})
+
+test('fetchCodexLimitsFromDir sorts candidates by mtime before applying the 400-file scan cap and traverses date dirs newest-first', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-mq-cap400-'))
+  try {
+    const oldDay = join(dir, '2025', '01', '01')
+    const newDay = join(dir, '2026', '11', '30')
+    mkdirSync(oldDay, { recursive: true })
+    mkdirSync(newDay, { recursive: true })
+
+    const baseMs = Date.parse('2026-11-29T00:00:00Z')
+    // Create 405 older rollout files in 2025/01/01 (exceeds CODEX_MAX_FILES = 400)
+    for (let i = 0; i < 405; i += 1) {
+      const f = join(oldDay, `session-${String(i).padStart(4, '0')}.jsonl`)
+      writeFileSync(
+        f,
+        JSON.stringify({
+          timestamp: '2026-11-29T01:00:00.000Z',
+          payload: { rate_limits: { primary: { used_percent: 12, window_minutes: 300, resets_at: 1796040000 } } },
+        }) + '\n',
+      )
+      const t = new Date(baseMs + i * 1000)
+      utimesSync(f, t, t)
+    }
+
+    // 406th file: lives in newer date dir 2026/11/30 with alphabetically-early name & newest mtime/event
+    const latestFile = join(newDay, 'aaa-latest.jsonl')
+    writeFileSync(
+      latestFile,
+      JSON.stringify({
+        timestamp: '2026-11-30T15:00:00.000Z',
+        payload: { rate_limits: { primary: { used_percent: 88, window_minutes: 300, resets_at: 1796060000 } } },
+      }) + '\n',
+    )
+    const newestTime = new Date(Date.parse('2026-11-30T15:00:00Z'))
+    utimesSync(latestFile, newestTime, newestTime)
+
+    // listRollouts traverses 2026/11/30 before 2025/01/01 even under a tight limit
+    const headOnly = await host.listRollouts(dir, 0, [], 1)
+    assert.equal(headOnly.length, 1)
+    assert.equal(headOnly[0], latestFile)
+
+    // Full scan discovers the 406th newest file while keeping the cache bounded at 400 files
+    const cache = new Map()
+    const best = await host.fetchCodexLimitsFromDir(dir, cache)
+    assert.equal(best.primary.usedPct, 88)
+    assert.equal(best.sampledAt, '2026-11-30T15:00:00.000Z')
+    assert.equal(cache.size, 400)
+
+    // Flat-directory regression: even when 406 files live in one folder and the newest-mtime file
+    // sorts LAST by reverse filename ('000-newest.jsonl'), sorting by mtime before capping still finds it
+    const flatNewest = join(oldDay, '000-newest.jsonl')
+    writeFileSync(
+      flatNewest,
+      JSON.stringify({
+        timestamp: '2026-11-30T16:00:00.000Z',
+        payload: { rate_limits: { primary: { used_percent: 91, window_minutes: 300, resets_at: 1796070000 } } },
+      }) + '\n',
+    )
+    const evenNewer = new Date(Date.parse('2026-11-30T16:00:00Z'))
+    utimesSync(flatNewest, evenNewer, evenNewer)
+
+    const flatCache = new Map()
+    const flatBest = await host.fetchCodexLimitsFromDir(oldDay, flatCache)
+    assert.equal(flatBest.primary.usedPct, 91)
+    assert.equal(flatBest.sampledAt, '2026-11-30T16:00:00.000Z')
+    assert.equal(flatCache.size, 400)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

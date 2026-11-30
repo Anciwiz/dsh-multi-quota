@@ -54,8 +54,9 @@ const TIMEOUT_MS = 15000
 const MAX_HTTP_BODY_BYTES = 1024 * 1024
 const CODEX_TAIL_BYTES = 256 * 1024
 const CODEX_MAX_SCAN_BYTES = 4 * 1024 * 1024
-// 扫描上限：单次最多看这么多个会话文件，单个文件超过上限就跳过（不让伪造的大文件拖死面板）
+// 扫描上限：单次最多解析这么多个最新修改的会话文件；目录枚举也设硬上限以防极端目录拖死面板
 const CODEX_MAX_FILES = 400
+const CODEX_MAX_ENUM_FILES = 4000
 const CODEX_MAX_FILE_BYTES = 64 * 1024 * 1024
 const MAX_DATE_MS = 8.64e15
 
@@ -348,20 +349,26 @@ async function fetchActivity() {
 // Codex 每轮结束时会把服务端返回的 rate_limits 写进 rollout jsonl：
 //   primary = 5 小时窗口（window_minutes 300），secondary = 周窗口（10080）
 //   used_percent 是「已用」，resets_at 是 Unix 秒。
-async function listRollouts(dir, depth, out) {
+function compareEntryNamesDesc(a, b) {
+  return b.name.localeCompare(a.name, 'en', { numeric: true })
+}
+
+async function listRollouts(dir, depth, out, limit = CODEX_MAX_ENUM_FILES) {
   let entries
   try {
     entries = await readdir(dir, { withFileTypes: true })
   } catch (err) {
     return out
   }
+  // 优先按目录/文件名倒序遍历（日期目录 YYYY/MM/DD 从新到旧），避免先扫满历史旧文件
+  entries.sort(compareEntryNamesDesc)
   for (const entry of entries) {
-    if (out.length >= CODEX_MAX_FILES) return out
+    if (out.length >= limit) return out
     // 不跟随符号链接：能写 ~/.codex 的进程不该借一个链接把扫描引到别处
     if (entry.isSymbolicLink()) continue
     const target = join(dir, entry.name)
     if (entry.isDirectory()) {
-      if (depth < 3) await listRollouts(target, depth + 1, out)
+      if (depth < 3) await listRollouts(target, depth + 1, out, limit)
     } else if (entry.isFile() && entry.name.endsWith('.jsonl')) {
       out.push(target)
     }
@@ -549,13 +556,10 @@ async function fetchCodexLimitsFromDir(sessionsDir, fileCache, readFn) {
   const reader = readFn || readLastRateLimitsFromFile
   const files = await listRollouts(sessionsDir, 0, [])
   if (!files.length) throw new Error('no-sessions')
-  const seen = new Set(files)
-  for (const existing of cache.keys()) {
-    if (!seen.has(existing)) cache.delete(existing)
-  }
 
-  const candidates = []
-  let validFiles = 0
+  // 先对候选文件取 stat 并按 mtime 倒序排序，再施加 CODEX_MAX_FILES 扫描上限，
+  // 避免会话总数超过上限后在排序前截断、漏掉最近更新的会话。
+  const stated = []
   for (const file of files) {
     let info
     try {
@@ -568,7 +572,19 @@ async function fetchCodexLimitsFromDir(sessionsDir, fileCache, readFn) {
       cache.delete(file)
       continue
     }
-    validFiles += 1
+    stated.push({ file, info })
+  }
+  if (!stated.length) throw new Error('no-sessions')
+  stated.sort((a, b) => b.info.mtimeMs - a.info.mtimeMs || b.file.localeCompare(a.file, 'en', { numeric: true }))
+  const selected = stated.slice(0, CODEX_MAX_FILES)
+
+  const seen = new Set(selected.map((item) => item.file))
+  for (const existing of cache.keys()) {
+    if (!seen.has(existing)) cache.delete(existing)
+  }
+
+  const candidates = []
+  for (const { file, info } of selected) {
     const cached = cache.get(file)
     const hasPending = !!(cached && cached.pendingEnd > cached.pendingStart)
     const unchanged = !!(cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size)
@@ -710,7 +726,6 @@ async function fetchCodexLimitsFromDir(sessionsDir, fileCache, readFn) {
     }
     if (found) candidates.push(found)
   }
-  if (!validFiles) throw new Error('no-sessions')
   const best = chooseLatestRateLimits(candidates)
   if (!best) throw new Error('no-rate-limits')
   return best
@@ -1219,6 +1234,8 @@ function parseCliUsage(payload) {
     pool[target.win] = value
   }
 
+  let matchedKnownBucket = false
+
   // 第一遍：只认四个已知桶 ID，它们的值永远优先
   for (const group of data.groups) {
     if (!group || typeof group !== 'object') continue
@@ -1226,7 +1243,10 @@ function parseCliUsage(payload) {
     for (const bucket of buckets) {
       if (!bucket || typeof bucket !== 'object') continue
       const target = CLI_BUCKETS[String(bucket.id || '')]
-      if (target) accept(bucket, target, false)
+      if (target) {
+        matchedKnownBucket = true
+        accept(bucket, target, false)
+      }
     }
   }
   // 第二遍：未知 ID 只在分组归属明确、window 明确，且该窗口还没有已知桶时补位，
@@ -1244,13 +1264,14 @@ function parseCliUsage(payload) {
       if (bucket.window === 'weekly') win = 'weekly'
       else if (bucket.window === '5h') win = 'fiveH'
       else continue
+      matchedKnownBucket = true
       accept(bucket, { pool: groupPool, win }, true)
     }
   }
   if (!Object.keys(pools).length) {
-    // 版本哨兵：输出里明明有分组/桶，却一个已知桶都对不上 → 上游改了格式，而不是「没额度」
+    // 区分「识别到已知桶但当前无可用百分比（禁用 / 仅返回 remaining_amount）」与「桶结构完全对不上」
     const hasBuckets = data.groups.some((g) => g && Array.isArray(g.buckets) && g.buckets.length)
-    throw new Error(hasBuckets ? 'cli-format-mismatch' : 'cli-no-quota')
+    throw new Error(hasBuckets && !matchedKnownBucket ? 'cli-format-mismatch' : 'cli-no-quota')
   }
   return { source: 'antigravity-cli', pools }
 }
@@ -1543,6 +1564,7 @@ export const __test__ = {
   eventTimeOf,
   extractLastRateLimits,
   readLastRateLimitsFromFile,
+  listRollouts,
   fetchCodexLimitsFromDir,
   chooseLatestRateLimits,
   readVarint,
