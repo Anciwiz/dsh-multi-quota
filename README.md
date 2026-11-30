@@ -98,7 +98,9 @@ Host 侧注册五条只读路由，Client 侧用相对路径同源取数：
 - 所有本地文件只在 Host 进程内解析，不写日志、不落盘、不回传页面。
 - 不读取、不展示任何 Token / Cookie / 账号名 / 邮箱。Gemini 的 `state.vscdb` 信封里同层确实带着账号名和邮箱，插件只解 `QuotaInfo` 字段，其余跳过。
 - 请求只发往官方用量接口与本地 CLI，不经过第三方中转。
-- 路由只监听本机回环，页面同源取数；跨站读取被 CORS 挡掉。
+- 路由只监听本机回环，页面同源取数；跨站读取被 CORS 挡掉。另外 Host 会检查 `Sec-Fetch-Site`，跨站请求直接回 403，外部页面连 `?force=1` 反复拉起本地 CLI 的门都没有。
+- 拉起 `agy` 子进程时按白名单重建环境变量，`GOOGLE_API_KEY`、`GEMINI_API_KEY`、`OPENAI_API_KEY` 这类凭证即使命中允许的前缀也不会透传。
+- Codex 会话扫描不跟随符号链接，并有文件数与单文件大小上限（400 个 / 64 MiB），伪造的大文件或链接不会拖死面板。
 
 ## 已知限制
 
@@ -136,11 +138,13 @@ Host 侧注册五条只读路由，Client 侧用相对路径同源取数：
 ## 开发与测试
 
 ```bash
-npm test                                # 29 条测试，不依赖真实订阅与 CLI
+npm test                                # 39 条测试，不依赖真实订阅与 CLI
 npm run check:release -- --registry     # 源码 / 索引 / npm 版本一致性
 ```
 
-`test/host.test.mjs` 覆盖路由注册与 HEAD 短路、尾扫预算与续扫、凭证解析、protobuf 边界、响应脱敏；`test/client.test.mjs` 覆盖过期窗口汇总、来源回退顺序、手动校准与状态序列。两者都只用假的 `ctx` 和临时目录，不联网。
+`test/host.test.mjs` 覆盖路由注册与 HEAD 短路、跨站拒绝、子进程环境白名单、尾扫预算与续扫、凭证解析、protobuf 边界、响应脱敏；`test/client.test.mjs` 覆盖过期窗口汇总、来源回退顺序、手动校准与状态序列；`test/contract.test.mjs` 用金标样本锁住两份逆向契约（IDE 的 `UserStatus.33/.15` 与 `agy` 的四个桶 ID），上游一改字段号就先红，而不是在面板上静默显示错数。三份都只用假的 `ctx` 和临时目录，不联网。
+
+CI 在 Ubuntu / Windows × Node 22 / 24 上矩阵跑一遍。
 
 兼容性：`engines.dsh >= 0.2.2-rc.5`；宿主需要 Node 20+（内部用到 `node:sqlite`，DSH 自带运行时满足）。
 

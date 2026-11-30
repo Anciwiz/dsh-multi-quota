@@ -1089,7 +1089,45 @@ window.__ModuleLoader__.load({
       const headers = force
         ? { accept: 'application/json', 'x-quota-force': '1' }
         : { accept: 'application/json' };
-      return fetch(route, { headers: headers }).then(function (res) { return res.json(); });
+      return fetch(route, { headers: headers }).then(function (res) {
+        // 4xx/5xx 也要读 body：403（跨站被挡）和 500 的错误码就在里面
+        if (!res.ok) {
+          return res.json().then(
+            function (body) {
+              if (body && typeof body.error === 'string') return { ok: false, error: body.error };
+              return { ok: false, error: 'http-' + res.status };
+            },
+            function () {
+              return { ok: false, error: 'http-' + res.status };
+            },
+          );
+        }
+        return res.json();
+      });
+    }
+
+    // 五个轮询共用一套逻辑：挂载即拉一次（手动刷新时首轮带 force），之后每 60 秒一次，卸载停表
+    function usePoll(route, tick, handle) {
+      useEffect(function () {
+        let alive = true;
+        function pull(force) {
+          fetchJson(route, force)
+            .then(function (body) {
+              if (alive) handle(body, null);
+            })
+            .catch(function (err) {
+              if (alive) handle(null, err);
+            });
+        }
+        pull(tick > 0);
+        const timer = window.setInterval(function () {
+          pull(false);
+        }, LIVE_POLL_MS);
+        return function () {
+          alive = false;
+          window.clearInterval(timer);
+        };
+      }, [tick]);
     }
 
     // ---- 主组件 ----
@@ -1101,6 +1139,11 @@ window.__ModuleLoader__.load({
       const initialState = useState(loadState);
       const state = initialState[0];
       const setState = initialState[1];
+
+      // 持久化集中在这里：setState 的 updater 只负责算出下一份状态，保持纯函数
+      useEffect(function () {
+        saveState(state);
+      }, [state]);
 
       const initialNow = useState(Date.now());
       const now = initialNow[0];
@@ -1141,89 +1184,50 @@ window.__ModuleLoader__.load({
       }, []);
 
       // 官方额度轮询：挂载即拉一次，之后每 60 秒一次；手动刷新首轮带强制标记
-      useEffect(function () {
-        let alive = true;
-        function pull(force) {
-          fetchJson(LIVE_ROUTE, force)
-            .then(function (body) {
-              if (!alive) return;
-              if (body && body.ok && body.data) {
-                setLive({ status: 'ok', data: body.data, fetchedAt: body.fetchedAt || Date.now(), error: null });
-              } else {
-                setLive({ status: 'error', data: null, fetchedAt: null, error: (body && body.error) || '未知错误' });
-              }
-            })
-            .catch(function (err) {
-              if (!alive) return;
-              setLive({ status: 'error', data: null, fetchedAt: null, error: String((err && err.message) || err) });
-            });
+      usePoll(LIVE_ROUTE, usageTick, function (body, err) {
+        if (err) {
+          setLive({ status: 'error', data: null, fetchedAt: null, error: String((err && err.message) || err) });
+          return;
         }
-        pull(usageTick > 0);
-        const timer = window.setInterval(function () { pull(false); }, LIVE_POLL_MS);
-        return function () {
-          alive = false;
-          window.clearInterval(timer);
-        };
-      }, [usageTick]);
+        if (body && body.ok && body.data) {
+          setLive({ status: 'ok', data: body.data, fetchedAt: body.fetchedAt || Date.now(), error: null });
+        } else {
+          setLive({ status: 'error', data: null, fetchedAt: null, error: (body && body.error) || '未知错误' });
+        }
+      });
 
       // 本机活动探测：ChatGPT 最近一次真实使用时间（用于无快照时的半自动 5h 计时）
       const initialActivity = useState(null);
       const activity = initialActivity[0];
       const setActivity = initialActivity[1];
 
-      useEffect(function () {
-        let alive = true;
-        function pullActivity(force) {
-          fetchJson(ACTIVITY_ROUTE, force)
-            .then(function (body) {
-              if (!alive || !body || !body.ok || !body.data) return;
-              const mapped = {
-                'chatgpt-plus': body.data.chatgpt || null,
-                'gemini-ai-pro': body.data.gemini || null,
-              };
-              setActivity(mapped);
-              applyActivity(mapped);
-            })
-            .catch(function () {
-              /* 活动探测失败不影响主界面 */
-            });
-        }
-        pullActivity(codexTick > 0);
-        const timer = window.setInterval(function () { pullActivity(false); }, LIVE_POLL_MS);
-        return function () {
-          alive = false;
-          window.clearInterval(timer);
+      usePoll(ACTIVITY_ROUTE, codexTick, function (body) {
+        // 活动探测失败不影响主界面
+        if (!body || !body.ok || !body.data) return;
+        const mapped = {
+          'chatgpt-plus': body.data.chatgpt || null,
+          'gemini-ai-pro': body.data.gemini || null,
         };
-      }, [codexTick]);
+        setActivity(mapped);
+        applyActivity(mapped);
+      });
 
       // ChatGPT 侧：Codex 会话里的服务端额度快照（真实 5h / 周窗口）
       const initialCodex = useState({ status: 'loading', data: null, fetchedAt: null, error: null });
       const codex = initialCodex[0];
       const setCodex = initialCodex[1];
 
-      useEffect(function () {
-        let alive = true;
-        function pullCodex(force) {
-          fetchJson(CODEX_ROUTE, force)
-            .then(function (body) {
-              if (!alive) return;
-              if (body && body.ok) {
-                setCodex({ status: 'ok', data: body.data, fetchedAt: body.fetchedAt, error: null });
-              } else {
-                setCodex({ status: 'error', data: null, fetchedAt: null, error: (body && body.error) || 'unknown' });
-              }
-            })
-            .catch(function () {
-              if (alive) setCodex({ status: 'error', data: null, fetchedAt: null, error: 'network' });
-            });
+      usePoll(CODEX_ROUTE, codexTick, function (body, err) {
+        if (err) {
+          setCodex({ status: 'error', data: null, fetchedAt: null, error: 'network' });
+          return;
         }
-        pullCodex(codexTick > 0);
-        const timer = window.setInterval(function () { pullCodex(false); }, LIVE_POLL_MS);
-        return function () {
-          alive = false;
-          window.clearInterval(timer);
-        };
-      }, [codexTick]);
+        if (body && body.ok) {
+          setCodex({ status: 'ok', data: body.data, fetchedAt: body.fetchedAt, error: null });
+        } else {
+          setCodex({ status: 'error', data: null, fetchedAt: null, error: (body && body.error) || 'unknown' });
+        }
+      });
 
       // Gemini 侧：Antigravity IDE 落盘的额度快照（只读，可能滞后，界面上标「缓存」）
       const initialGemini = useState({
@@ -1232,25 +1236,9 @@ window.__ModuleLoader__.load({
       const gemini = initialGemini[0];
       const setGemini = initialGemini[1];
 
-      useEffect(function () {
-        let alive = true;
-        function pullGemini(force) {
-          fetchJson(GEMINI_ROUTE, force)
-            .then(function (body) {
-              if (!alive) return;
-              setGemini(function (prev) { return applyGeminiSnapResponse(prev, body, 'unknown'); });
-            })
-            .catch(function () {
-              if (alive) setGemini(function (prev) { return applyGeminiSnapResponse(prev, null, 'network'); });
-            });
-        }
-        pullGemini(geminiTick > 0);
-        const timer = window.setInterval(function () { pullGemini(false); }, LIVE_POLL_MS);
-        return function () {
-          alive = false;
-          window.clearInterval(timer);
-        };
-      }, [geminiTick]);
+      usePoll(GEMINI_ROUTE, geminiTick, function (body, err) {
+        setGemini(function (prev) { return applyGeminiSnapResponse(prev, err ? null : body, err ? 'network' : 'unknown'); });
+      });
 
       // Gemini 侧：官方 CLI 只读查询（两池 × 周/5 小时，Host 侧缓存 10 分钟）
       const initialGeminiCli = useState({
@@ -1259,25 +1247,9 @@ window.__ModuleLoader__.load({
       const geminiCli = initialGeminiCli[0];
       const setGeminiCli = initialGeminiCli[1];
 
-      useEffect(function () {
-        let alive = true;
-        function pullGeminiCli(force) {
-          fetchJson(GEMINI_CLI_ROUTE, force)
-            .then(function (body) {
-              if (!alive) return;
-              setGeminiCli(function (prev) { return applyGeminiCliResponse(prev, body, 'unknown'); });
-            })
-            .catch(function () {
-              if (alive) setGeminiCli(function (prev) { return applyGeminiCliResponse(prev, null, 'network'); });
-            });
-        }
-        pullGeminiCli(geminiTick > 0);
-        const timer = window.setInterval(function () { pullGeminiCli(false); }, LIVE_POLL_MS);
-        return function () {
-          alive = false;
-          window.clearInterval(timer);
-        };
-      }, [geminiTick]);
+      usePoll(GEMINI_CLI_ROUTE, geminiTick, function (body, err) {
+        setGeminiCli(function (prev) { return applyGeminiCliResponse(prev, err ? null : body, err ? 'network' : 'unknown'); });
+      });
 
       function applyActivity(snapshot) {
         setState(function (prev) {
@@ -1304,7 +1276,6 @@ window.__ModuleLoader__.load({
             changed = true;
           }
           if (!changed) return prev;
-          saveState(draft);
           return draft;
         });
       }
@@ -1338,7 +1309,6 @@ window.__ModuleLoader__.load({
           }
           const current = draft.subs[id] ? draft.subs[id] : emptySub();
           draft.subs[id] = Object.assign({}, current, patch);
-          saveState(draft);
           return draft;
         });
       }
@@ -1358,14 +1328,12 @@ window.__ModuleLoader__.load({
           };
           pools[poolKey] = Object.assign({}, pools[poolKey], patch);
           draft.subs[target] = Object.assign({}, cur, { pools: pools, calibratedAt: Date.now() });
-          saveState(draft);
           return draft;
         });
       }
       function togglePosition() {
         setState(function (prev) {
           const draft = { v: 2, position: prev.position === 'bottom' ? 'top' : 'bottom', subs: prev.subs };
-          saveState(draft);
           return draft;
         });
       }

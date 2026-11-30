@@ -17,7 +17,7 @@ import { open, readFile, readdir, stat } from 'node:fs/promises'
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { execFile } from 'node:child_process'
 import { homedir, tmpdir } from 'node:os'
-import { isAbsolute, join } from 'node:path'
+import { isAbsolute, join, posix, win32 } from 'node:path'
 import { promisify } from 'node:util'
 import https from 'node:https'
 
@@ -32,7 +32,7 @@ function readPluginVersion() {
   } catch (err) {
     /* 兜底版本号 */
   }
-  return '1.9.4'
+  return '0.0.0-unknown'
 }
 
 const USER_AGENT = 'dsh-multi-quota/' + readPluginVersion()
@@ -54,6 +54,9 @@ const TIMEOUT_MS = 15000
 const MAX_HTTP_BODY_BYTES = 1024 * 1024
 const CODEX_TAIL_BYTES = 256 * 1024
 const CODEX_MAX_SCAN_BYTES = 4 * 1024 * 1024
+// 扫描上限：单次最多看这么多个会话文件，单个文件超过上限就跳过（不让伪造的大文件拖死面板）
+const CODEX_MAX_FILES = 400
+const CODEX_MAX_FILE_BYTES = 64 * 1024 * 1024
 const MAX_DATE_MS = 8.64e15
 
 const HOME = homedir()
@@ -353,10 +356,13 @@ async function listRollouts(dir, depth, out) {
     return out
   }
   for (const entry of entries) {
+    if (out.length >= CODEX_MAX_FILES) return out
+    // 不跟随符号链接：能写 ~/.codex 的进程不该借一个链接把扫描引到别处
+    if (entry.isSymbolicLink()) continue
     const target = join(dir, entry.name)
     if (entry.isDirectory()) {
       if (depth < 3) await listRollouts(target, depth + 1, out)
-    } else if (entry.name.endsWith('.jsonl')) {
+    } else if (entry.isFile() && entry.name.endsWith('.jsonl')) {
       out.push(target)
     }
   }
@@ -555,6 +561,10 @@ async function fetchCodexLimitsFromDir(sessionsDir, fileCache, readFn) {
     try {
       info = await stat(file)
     } catch (err) {
+      cache.delete(file)
+      continue
+    }
+    if (!info.isFile() || info.size > CODEX_MAX_FILE_BYTES) {
       cache.delete(file)
       continue
     }
@@ -946,6 +956,12 @@ function observeGeminiPools(pools, models, dbMtime, state, nowFn) {
   return { pools: annotated, snapshotAt: safeIsoFromMs(latestMs) }
 }
 
+// 版本哨兵：快照里确实有模型配置段（field 33），却一条额度都解不出来，
+// 说明 IDE 换了字段号/结构而不是「没有额度」。宁可显示「契约变了」也不要静默给 0。
+function looksLikeFormatDrift(statusFields, models) {
+  return Boolean(pickBytes(statusFields, 33)) && !models.length
+}
+
 async function fetchGeminiSnapshot() {
   const located = resolveGeminiStateDb()
   if (!located.path) throw new Error(located.error)
@@ -987,6 +1003,7 @@ async function fetchGeminiSnapshot() {
   const status = decodeUserStatus(raw)
   if (!status) throw new Error('decode-failed')
   const models = extractModelQuotas(status)
+  if (looksLikeFormatDrift(status, models)) throw new Error('contract-mismatch')
   const pools = groupPools(models)
   if (!pools) throw new Error('no-quota')
   const observed = observeGeminiPools(pools, models, dbMtime)
@@ -1057,7 +1074,8 @@ function findAgyInPath(pathEnv, platform, fileExists) {
     // 在任意平台单测里同时校验 Windows 与 POSIX 绝对路径规则
     const abs = plat === 'win32' ? /^[a-zA-Z]:[\\/]/.test(dir) || dir.startsWith('\\\\') : dir.startsWith('/')
     if (!abs) continue
-    const candidate = join(dir, binName)
+    // 用目标平台的路径拼接，避免在 POSIX 上把 Windows 绝对路径拼成 C:\Tools/agy.exe
+    const candidate = plat === 'win32' ? win32.join(dir, binName) : posix.join(dir, binName)
     if (checkFile(candidate)) return candidate
   }
   return null
@@ -1102,7 +1120,23 @@ const CLI_ENV_ALLOW = new Set([
   'NODE_EXTRA_CA_CERTS',
 ])
 
-const CLI_ENV_PREFIXES = ['LC_', 'AGY_', 'GEMINI_', 'GOOGLE_']
+// 只透传 Antigravity 自己的开关与本地化变量。GEMINI_/GOOGLE_ 前缀曾经整体放行，
+// 但宿主机上真存在 GOOGLE_API_KEY 时会被原样带进子进程，与「隔离无关凭证」的承诺不符，
+// 因此改成默认拒绝、必要时用 CLI_ENV_EXTRA_ALLOW 精确追加。
+const CLI_ENV_PREFIXES = ['LC_', 'AGY_']
+
+// 即使将来有人往允许列表里加前缀，这些名字也永不透传。
+const CLI_ENV_DENY = new Set([
+  'GOOGLE_API_KEY',
+  'GEMINI_API_KEY',
+  'GOOGLE_APPLICATION_CREDENTIALS',
+  'GOOGLE_OAUTH_ACCESS_TOKEN',
+  'OPENAI_API_KEY',
+  'ANTHROPIC_API_KEY',
+  'OPENCODE_GO_API_KEY',
+  'OPENCODE_API_KEY',
+  'GITHUB_TOKEN',
+])
 
 // 构造最小化的 CLI 子进程环境：只透传系统/代理/目录与 Antigravity 相关变量，
 // 隔离 OPENCODE_GO_API_KEY、OPENAI_API_KEY 等无关敏感凭证。
@@ -1112,6 +1146,7 @@ function buildCliEnv(baseEnv, workDir) {
   for (const [key, val] of Object.entries(src)) {
     if (typeof val !== 'string') continue
     const upper = key.toUpperCase()
+    if (CLI_ENV_DENY.has(upper)) continue
     if (CLI_ENV_ALLOW.has(key) || CLI_ENV_ALLOW.has(upper) || CLI_ENV_PREFIXES.some((p) => upper.startsWith(p))) {
       out[key] = val
     }
@@ -1212,7 +1247,11 @@ function parseCliUsage(payload) {
       accept(bucket, { pool: groupPool, win }, true)
     }
   }
-  if (!Object.keys(pools).length) throw new Error('cli-no-quota')
+  if (!Object.keys(pools).length) {
+    // 版本哨兵：输出里明明有分组/桶，却一个已知桶都对不上 → 上游改了格式，而不是「没额度」
+    const hasBuckets = data.groups.some((g) => g && Array.isArray(g.buckets) && g.buckets.length)
+    throw new Error(hasBuckets ? 'cli-format-mismatch' : 'cli-no-quota')
+  }
   return { source: 'antigravity-cli', pools }
 }
 
@@ -1279,12 +1318,14 @@ const KNOWN_ERROR_CODES = new Set([
   'no-status-row',
   'decode-failed',
   'no-quota',
+  'contract-mismatch',
   'cli-not-found',
   'cli-invalid-json',
   'cli-status-error',
   'cli-not-logged-in',
   'cli-no-usage-data',
   'cli-no-quota',
+  'cli-format-mismatch',
   'cli-timeout',
   'failed',
 ])
@@ -1422,6 +1463,19 @@ function isForceRequest(req) {
   return new URLSearchParams(url.slice(q + 1)).get('force') === '1'
 }
 
+// 只接受同源页面（或直接打开/地址栏访问，sec-fetch-site: none）发起的请求。
+// 路由本身不带鉴权，任何本机页面都能 fetch；加上这条以后，外部站点即使猜到路径也读不到，
+// 更不能借 ?force=1 反复触发起 CLI 子进程。
+const ALLOWED_FETCH_SITES = new Set(['same-origin', 'none'])
+
+function isCrossSiteRequest(req) {
+  const headers = req && req.headers
+  if (!headers) return false
+  const raw = headers['sec-fetch-site']
+  if (raw === undefined || raw === null) return false
+  return !ALLOWED_FETCH_SITES.has(String(raw).trim().toLowerCase())
+}
+
 function sendJson(req, res, body) {
   res.setHeader('content-type', 'application/json; charset=utf-8')
   res.setHeader('cache-control', 'no-store')
@@ -1438,6 +1492,11 @@ function createRouteHandler(load) {
       res.statusCode = 405
       res.setHeader('allow', 'GET, HEAD')
       sendJson(req, res, {})
+      return
+    }
+    if (isCrossSiteRequest(req)) {
+      res.statusCode = 403
+      sendJson(req, res, { ok: false, error: 'cross-site' })
       return
     }
     // HEAD 仅做路由存活探测，不触发冷缓存加载或拉起外部 CLI
@@ -1488,7 +1547,9 @@ export const __test__ = {
   chooseLatestRateLimits,
   readVarint,
   decodeMessage,
+  decodeUserStatus,
   extractModelQuotas,
+  looksLikeFormatDrift,
   groupPools,
   observeGeminiPools,
   findAgyInPath,
@@ -1501,6 +1562,7 @@ export const __test__ = {
   hasExpiredGeminiCli,
   createCachedLoader,
   isForceRequest,
+  isCrossSiteRequest,
   sendJson,
   createRouteHandler,
 }

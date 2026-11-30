@@ -1,0 +1,48 @@
+{
+  "conversation_id": "",
+  "status": "SUCCESS",
+  "response": "usage output (omitted)",
+  "command": {
+    "name": "usage",
+    "data": {
+      "groups": [
+        {
+          "name": "Gemini Models",
+          "description": "Gemini quota",
+          "buckets": [
+            {
+              "id": "gemini-weekly",
+              "window": "weekly",
+              "remaining_fraction": 0.9268649,
+              "reset_time": "2026-12-06T07:44:40Z"
+            },
+            {
+              "id": "gemini-5h",
+              "window": "5h",
+              "remaining_fraction": 0.7730078,
+              "reset_time": "2026-11-29T18:30:49Z"
+            }
+          ]
+        },
+        {
+          "name": "Claude and GPT models",
+          "description": "third-party quota",
+          "buckets": [
+            {
+              "id": "3p-weekly",
+              "window": "weekly",
+              "remaining_fraction": 1,
+              "reset_time": "1970-01-01T00:00:00Z"
+            },
+            {
+              "id": "3p-5h",
+              "window": "5h",
+              "remaining_fraction": 1,
+              "reset_time": "1970-01-01T00:00:00Z"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

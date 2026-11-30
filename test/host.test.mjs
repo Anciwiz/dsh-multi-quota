@@ -555,6 +555,74 @@ test('findAgyInPath ignores CWD/relative entries and buildCliEnv scrubs unrelate
   assert.equal(env.AGY_LOG_DIR, 'C:\\Temp\\work')
 })
 
+test('findAgyInPath 用目标平台拼接候选，POSIX 宿主也能正确识别 Windows 绝对路径', () => {
+  const existing = new Set(['C:\\Tools\\agy.exe', '/opt/agy/bin/agy'])
+  assert.equal(host.findAgyInPath('C:\\Tools', 'win32', (p) => existing.has(p)), 'C:\\Tools\\agy.exe')
+  // 关键回归：宿主是 POSIX 时不能用 posix.join 去拼 Windows 路径
+  assert.equal(host.findAgyInPath('/opt/agy/bin', 'linux', (p) => existing.has(p)), '/opt/agy/bin/agy')
+})
+
+test('buildCliEnv 拒绝凭证类变量，即使名字命中允许的前缀', () => {
+  const env = host.buildCliEnv(
+    {
+      PATH: '/usr/bin',
+      LC_ALL: 'zh_CN.UTF-8',
+      AGY_PROFILE: 'default',
+      // 以下都命中「绝不放行」名单，或根本不在允许列表里
+      GOOGLE_API_KEY: 'AIza-should-not-leak',
+      GEMINI_API_KEY: 'gm-should-not-leak',
+      GOOGLE_APPLICATION_CREDENTIALS: '/home/u/sa.json',
+      GITHUB_TOKEN: 'ghp_should_not_leak',
+      LC_CREDENTIAL: 'lc-should-not-matter',
+    },
+    '/tmp/work',
+  )
+  assert.equal(env.GOOGLE_API_KEY, undefined)
+  assert.equal(env.GEMINI_API_KEY, undefined)
+  assert.equal(env.GOOGLE_APPLICATION_CREDENTIALS, undefined)
+  assert.equal(env.GITHUB_TOKEN, undefined)
+  assert.equal(env.LC_ALL, 'zh_CN.UTF-8')
+  assert.equal(env.AGY_PROFILE, 'default')
+})
+
+test('createRouteHandler rejects cross-site fetches with 403 before touching the loader', async () => {
+  let calls = 0
+  const handler = host.createRouteHandler(async () => {
+    calls += 1
+    return { at: 1, payload: { rolling: null, weekly: null, monthly: null } }
+  })
+
+  function makeRes() {
+    return {
+      statusCode: 200,
+      headers: {},
+      body: '',
+      setHeader(k, v) { this.headers[k.toLowerCase()] = v },
+      end(chunk) { if (chunk) this.body += chunk },
+    }
+  }
+
+  // 跨站页面：被挡，且绝不触发加载（否则外部页面能拿 ?force=1 反复拉起 CLI）
+  const crossRes = makeRes()
+  await handler({ method: 'GET', url: '/quota-monitor/gemini-cli?force=1', headers: { 'sec-fetch-site': 'cross-site' } }, crossRes)
+  assert.equal(crossRes.statusCode, 403)
+  assert.deepEqual(JSON.parse(crossRes.body), { ok: false, error: 'cross-site' })
+  assert.equal(calls, 0)
+
+  // 同源页面与直接打开（none）都放行
+  for (const site of ['same-origin', undefined]) {
+    const res = makeRes()
+    await handler({ method: 'GET', url: '/quota-monitor/usage', headers: site ? { 'sec-fetch-site': site } : {} }, res)
+    assert.equal(res.statusCode, 200)
+    assert.equal(JSON.parse(res.body).ok, true)
+  }
+  assert.equal(calls, 2)
+
+  assert.equal(host.isCrossSiteRequest({ headers: { 'sec-fetch-site': 'same-site' } }), true)
+  assert.equal(host.isCrossSiteRequest({ headers: { 'sec-fetch-site': 'none' } }), false)
+  assert.equal(host.isCrossSiteRequest({ headers: {} }), false)
+})
+
 test('createCachedLoader deduplicates inflight, honors failure cooldown, and preserves last success timestamp', async () => {
   let now = 1_000_000
   let calls = 0
